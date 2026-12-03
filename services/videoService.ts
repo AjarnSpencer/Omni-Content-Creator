@@ -3,6 +3,7 @@
  * Merges a static image (infographic) with an audio file into an MP4 video.
  * Uses MediaRecorder API for client-side encoding.
  */
+import { enforceSvgContainment } from './svgLayout';
 
 export const createVideoFromImagesAndAudio = async (
   slides: { imageUrl: string; svgContent: string | null; audioBlob?: Blob }[],
@@ -44,11 +45,12 @@ export const createVideoFromImagesAndAudio = async (
         let svgImg: HTMLImageElement | null = null;
         if (s.svgContent) {
           svgImg = new Image();
-          // Ensure SVG has correct dimensions and styles before drawing
+          // Ensure SVG has correct dimensions, containment, and styles before drawing
           const parser = new DOMParser();
           const svgDoc = parser.parseFromString(s.svgContent, "image/svg+xml");
           const svgEl = svgDoc.querySelector("svg");
           if (svgEl) {
+            enforceSvgContainment(svgEl, width, height);
             svgEl.setAttribute("width", width.toString());
             svgEl.setAttribute("height", height.toString());
             if ('style' in svgEl && (svgEl as any).style) {

@@ -109,6 +109,53 @@ export enum ArtStyle {
   POLYNESIAN_TATAU = 'POLYNESIAN_TATAU',
   MANGA_MODERN = 'MANGA_MODERN',
   STEAMPUNK_VICTORIAN = 'STEAMPUNK_VICTORIAN',
+  // Expanded Fine Art, Printmaking, Craft & Graphic Styles
+  BATIK = 'BATIK',
+  CHALK_ART = 'CHALK_ART',
+  CHARCOAL_SKETCH = 'CHARCOAL_SKETCH',
+  COLLAGE = 'COLLAGE',
+  CROSS_STITCH = 'CROSS_STITCH',
+  CYANOTYPE = 'CYANOTYPE',
+  DADAISM = 'DADAISM',
+  EMBROIDERY = 'EMBROIDERY',
+  EXPRESSIONISM = 'EXPRESSIONISM',
+  FELT_ART = 'FELT_ART',
+  FLAT_ILLUSTRATION = 'FLAT_ILLUSTRATION',
+  FOLK_ART = 'FOLK_ART',
+  GOUACHE_PAINTING = 'GOUACHE_PAINTING',
+  GRAFFITI_MURAL = 'GRAFFITI_MURAL',
+  ISOMETRIC = 'ISOMETRIC',
+  LINOCUT = 'LINOCUT',
+  LOW_POLY = 'LOW_POLY',
+  MIDCENTURY_MODERN = 'MIDCENTURY_MODERN',
+  MOSAIC_TILE = 'MOSAIC_TILE',
+  NEEDLE_FELTING = 'NEEDLE_FELTING',
+  ORIGAMI = 'ORIGAMI',
+  PAPERCUT_LIGHTBOX = 'PAPERCUT_LIGHTBOX',
+  PASTEL_DRAWING = 'PASTEL_DRAWING',
+  PEN_AND_INK = 'PEN_AND_INK',
+  PHOTOMONTAGE = 'PHOTOMONTAGE',
+  POINTILLISM = 'POINTILLISM',
+  POP_ART = 'POP_ART',
+  QUILLING = 'QUILLING',
+  RESIN_ART = 'RESIN_ART',
+  RISOGRAPH_PRINT = 'RISOGRAPH_PRINT',
+  SCREEN_PRINTING = 'SCREEN_PRINTING',
+  SHADOW_PUPPETRY = 'SHADOW_PUPPETRY',
+  STENCIL_ART = 'STENCIL_ART',
+  STREET_ART = 'STREET_ART',
+  SUMI_E_INK_WASH = 'SUMI_E_INK_WASH',
+  TAPESTRY = 'TAPESTRY',
+  TERRAZZO = 'TERRAZZO',
+  VOXEL_ART = 'VOXEL_ART',
+  WOODCUT = 'WOODCUT',
+}
+
+export enum WritingTone {
+  DOCUMENTARY = 'DOCUMENTARY',
+  ESSAYIST = 'ESSAYIST',
+  STORYTELLER = 'STORYTELLER',
+  CONVERSATIONAL = 'CONVERSATIONAL',
 }
 
 export enum GenerationMode {
@@ -234,3 +281,47 @@ export interface Attachment {
   mimeType: string;
   data: string;
 }
+
+export type ModelTier = 'text' | 'image' | 'tts';
+
+export type ModelHealthStatus = 'verified' | 'unverified' | 'rate_limited' | 'quarantined';
+
+export interface ModelEntry {
+  id: string;
+  displayName: string;
+  description?: string;
+  tier: ModelTier;
+  status: ModelHealthStatus;
+  source: 'discovered' | 'baseline' | 'both';
+  qualityRank: number;
+  lastCheckedAt: string | null;
+  lastError?: string;
+  lastStatus?: number;
+}
+
+export interface RegistrySnapshot {
+  environment: string;
+  hasApiKey: boolean;
+  isRefreshing: boolean;
+  lastUpdatedAt: string | null;
+  nextScheduledRefreshAt: string | null;
+  refreshIntervalMs: number;
+  catalogDiscoveryOk: boolean;
+  catalogDiscoveryError?: string;
+  discoveredCount: number;
+  tiers: {
+    text: ModelEntry[];
+    image: ModelEntry[];
+    tts: ModelEntry[];
+  };
+  activeDefaults: {
+    text: string | null;
+    image: string | null;
+    tts: string | null;
+  };
+  allTextBlocked: boolean;
+  allImageBlocked: boolean;
+  allTtsBlocked: boolean;
+  diagnosticCode?: 'MISSING_API_KEY' | 'GCP_AUTH_KEY_RESTRICTION_CONFLICT' | 'ALL_MODELS_QUARANTINED' | null;
+}
+

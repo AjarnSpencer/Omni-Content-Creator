@@ -1,6 +1,7 @@
 import React, { useRef, useState, useMemo } from 'react';
 import { Download, Share2, Image as ImageIcon, FileImage, Loader2 } from 'lucide-react';
 import { ScriptType, AspectRatio, getDimensions, ArtStyle } from '../types';
+import { enforceSvgContainment } from '../services/svgLayout';
 
 interface DiagramCanvasProps {
   svgContent: string | null;
@@ -238,6 +239,9 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
       }
     });
 
+    // 5. Guarantee mathematical title & text containment inside container boxes and canvas bounds
+    enforceSvgContainment(svgElement, width, height, getFontStack(scriptType));
+
     return { doc, svgElement };
   };
 
@@ -248,7 +252,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     const { doc } = prepared;
     const serializer = new XMLSerializer();
     return serializer.serializeToString(doc);
-  }, [svgContent, scriptType, aspectRatio]);
+  }, [svgContent, scriptType, aspectRatio, artStyle]);
 
   const handleDownloadSVG = () => {
     if (!svgContent) return;

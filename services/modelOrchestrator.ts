@@ -1,28 +1,117 @@
 /**
- * Model Orchestration Layer
- * Provides capability tiers and automatic multi-tier failover for Gemini models.
- * Ensures future-proof resilience against model deprecations, sunsets, and regional restrictions.
+ * Self-Healing Client Model Orchestration Layer
+ *
+ * Hydrates live model tiers from the server's scheduled ModelRegistryService (/api/models/registry),
+ * automatically skips quarantined (403/404) models, ranks highest-quality verified models first,
+ * and triggers an automatic on-error live refresh + retry pass if all cached models fail.
  */
 
-import { callServerGenerateContent, GenerateContentResponse } from './geminiService';
+import type { ModelTier, RegistrySnapshot } from '../types';
 
 export const IMAGE_GENERATION_TIER: readonly string[] = [
-  'gemini-3-pro-image',          // Nano Banana Pro / Gemini Pro Image
-  'gemini-nano-banana-2.1',      // Nano Banana 2.1 (High-Quality 1K-4K)
-  'gemini-3.1-flash-lite-image', // Nano Banana Lite (Fast & Reliable)
+  'gemini-3-pro-image',
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-lite-image',
 ];
 
 export const TTS_AUDIO_TIER: readonly string[] = [
-  'gemini-3.8-flash-lite-tts',   // High-efficiency, low-latency, cost-optimized TTS
-  'gemini-3.8-flash-tts',        // Flagship audio & voice design model
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
 ];
 
 export const TEXT_GENERATION_TIER: readonly string[] = [
-  'gemini-4-hydrogen',           // Fast, intelligent Gemini 4 Flash
-  'gemini-4-argon',              // Complex reasoning & multi-step tasks
-  'gemini-4-carbon',             // Deep reasoning
-  'gemini-3.8-flash',            // Fallback Flash
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
 ];
+
+const STATIC_FALLBACKS: Record<ModelTier, readonly string[]> = {
+  text: TEXT_GENERATION_TIER,
+  image: IMAGE_GENERATION_TIER,
+  tts: TTS_AUDIO_TIER,
+};
+
+let cachedSnapshot: RegistrySnapshot | null = null;
+const registryListeners = new Set<(snapshot: RegistrySnapshot) => void>();
+
+export function subscribeToModelRegistry(listener: (snapshot: RegistrySnapshot) => void): () => void {
+  registryListeners.add(listener);
+  if (cachedSnapshot) {
+    listener(cachedSnapshot);
+  }
+  return () => {
+    registryListeners.delete(listener);
+  };
+}
+
+export function getCachedModelRegistry(): RegistrySnapshot | null {
+  return cachedSnapshot;
+}
+
+export function hydrateModelRegistry(snapshot: RegistrySnapshot): void {
+  cachedSnapshot = snapshot;
+  registryListeners.forEach((listener) => {
+    try {
+      listener(snapshot);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+export async function fetchModelRegistry(): Promise<RegistrySnapshot> {
+  const response = await fetch('/api/models/registry', {
+    method: 'GET',
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to load model registry (HTTP ${response.status})`);
+  }
+  const snapshot: RegistrySnapshot = await response.json();
+  hydrateModelRegistry(snapshot);
+  return snapshot;
+}
+
+export async function triggerModelRegistryRefresh(): Promise<RegistrySnapshot> {
+  const response = await fetch('/api/models/refresh', {
+    method: 'POST',
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    const errData = await response.json().catch(() => ({}));
+    throw new Error(errData.error || `Model refresh failed (HTTP ${response.status})`);
+  }
+  const snapshot: RegistrySnapshot = await response.json();
+  hydrateModelRegistry(snapshot);
+  return snapshot;
+}
+
+/**
+ * Returns the live quality-first, verified-first candidate list for a tier,
+ * automatically excluding models quarantined by live permission probes.
+ */
+export function getLiveTierModels(tier: ModelTier): string[] {
+  if (!cachedSnapshot) {
+    return [...STATIC_FALLBACKS[tier]];
+  }
+  const entries = cachedSnapshot.tiers[tier] || [];
+  const active = entries.filter((e) => e.status !== 'quarantined').map((e) => e.id);
+  if (active.length > 0) {
+    return active;
+  }
+  // If every entry is currently quarantined, still return the discovered/baseline list
+  // so an explicit user retry or auto-heal pass can test recovery.
+  const all = entries.map((e) => e.id);
+  return all.length > 0 ? all : [...STATIC_FALLBACKS[tier]];
+}
+
+export function isModelQuarantined(tier: ModelTier, modelId: string): boolean {
+  if (!cachedSnapshot || !modelId || modelId === 'auto') return false;
+  const entry = (cachedSnapshot.tiers[tier] || []).find((e) => e.id === modelId);
+  return entry?.status === 'quarantined';
+}
 
 export interface TierExecutionResult<T> {
   result: T;
@@ -30,18 +119,13 @@ export interface TierExecutionResult<T> {
 }
 
 /**
- * Checks if an error is a candidate for model failover (e.g. model deprecated, sunset, unsupported, or region-blocked).
+ * Checks if an error is a candidate for model failover (e.g. model deprecated, sunset, unsupported, or permission-blocked).
  */
 export const isFailoverCandidateError = (error: any): boolean => {
   if (!error) return false;
   const status = error.status || error.statusCode;
   const msg = (error.message || '').toLowerCase();
 
-  // 404: Not Found (model does not exist or deprecated/sunset)
-  // 400: Bad Request (unsupported modality, invalid model configuration)
-  // 403: Forbidden (region restriction, model access restricted)
-  // 429: Quota/Rate Limit
-  // 502/503: Service Unavailable / Temporary backend failure
   return (
     status === 404 ||
     status === 400 ||
@@ -53,6 +137,8 @@ export const isFailoverCandidateError = (error: any): boolean => {
     msg.includes('deprecated') ||
     msg.includes('unsupported') ||
     msg.includes('forbidden') ||
+    msg.includes('permission denied') ||
+    msg.includes('permission_denied') ||
     msg.includes('access forbidden') ||
     msg.includes('quota') ||
     msg.includes('resource_exhausted') ||
@@ -60,53 +146,139 @@ export const isFailoverCandidateError = (error: any): boolean => {
   );
 };
 
+function isPermissionOrNotFoundError(error: any): boolean {
+  const status = error?.status || error?.statusCode;
+  const msg = (error?.message || '').toLowerCase();
+  return (
+    status === 403 ||
+    status === 404 ||
+    msg.includes('permission denied') ||
+    msg.includes('permission_denied') ||
+    msg.includes('forbidden') ||
+    msg.includes('not found')
+  );
+}
+
+function buildOrderedCandidates(
+  tierKey: ModelTier | null,
+  baseModels: readonly string[],
+  preferredModel?: string
+): string[] {
+  const liveList = tierKey ? getLiveTierModels(tierKey) : [...baseModels];
+  const normalizedPref = preferredModel && preferredModel !== 'auto' ? preferredModel.trim() : '';
+
+  if (!normalizedPref) {
+    return liveList;
+  }
+
+  // If the user's preferred model is already quarantined in the live registry,
+  // automatically skip it and use the live verified pool so generation doesn't stall.
+  if (tierKey && isModelQuarantined(tierKey, normalizedPref) && liveList.some((m) => m !== normalizedPref)) {
+    console.info(
+      `[ModelOrchestrator] Skipping quarantined model "${normalizedPref}" in ${tierKey} tier; routing via live verified models.`
+    );
+    return liveList.filter((m) => m !== normalizedPref);
+  }
+
+  return [normalizedPref, ...liveList.filter((m) => m !== normalizedPref)];
+}
+
 /**
- * Executes a call across an ordered tier of models.
- * If the primary model fails or is deprecated, automatically falls back to subsequent models in the tier.
+ * Executes a call across a live, auto-updated tier of models.
+ * Automatically skips quarantined models, cascades on failure, and performs a single
+ * live server-side auto-heal refresh if all initially cached models fail with 403/404.
  */
 export async function executeTierWithFailover<T>(
   tierName: string,
-  models: readonly string[],
+  tierOrModels: ModelTier | readonly string[],
   fn: (model: string) => Promise<T>,
   preferredModel?: string
 ): Promise<TierExecutionResult<T>> {
-  // If preferred model is specified, move it to the front of the candidate list
-  const orderedModels = preferredModel && models.includes(preferredModel)
-    ? [preferredModel, ...models.filter(m => m !== preferredModel)]
-    : [...models];
+  const tierKey: ModelTier | null =
+    typeof tierOrModels === 'string' ? tierOrModels : null;
 
-  const errors: { model: string; error: string; status?: number }[] = [];
-
-  for (let i = 0; i < orderedModels.length; i++) {
-    const model = orderedModels[i];
+  // Ensure registry is hydrated on first call if available
+  if (tierKey && !cachedSnapshot) {
     try {
-      console.log(`[ModelOrchestrator] Trying ${tierName} model (${i + 1}/${orderedModels.length}): ${model}`);
-      const result = await fn(model);
-      return { result, modelUsed: model };
-    } catch (err: any) {
-      console.warn(`[ModelOrchestrator] Model ${model} in ${tierName} failed:`, err.message || err);
-      errors.push({
-        model,
-        error: err.message || String(err),
-        status: err.status || err.statusCode,
-      });
-
-      // If this is the last model in the tier, throw comprehensive error
-      if (i === orderedModels.length - 1) {
-        break;
-      }
-
-      // Check if we should fail over
-      if (isFailoverCandidateError(err)) {
-        console.info(`[ModelOrchestrator] Cascading to next ${tierName} candidate: ${orderedModels[i + 1]}`);
-        continue;
-      }
-
-      // If unexpected non-retryable error, still attempt next tier model to ensure maximum resilience
-      console.info(`[ModelOrchestrator] Attempting fallback to ${orderedModels[i + 1]} for resilience`);
+      await fetchModelRegistry();
+    } catch {
+      // Non-fatal; continue with curated baselines
     }
   }
 
-  const errorSummary = errors.map(e => `[${e.model}: ${e.error}]`).join(', ');
+  const baseModels: readonly string[] =
+    typeof tierOrModels === 'string' ? getLiveTierModels(tierOrModels) : tierOrModels;
+  const orderedModels = buildOrderedCandidates(tierKey, baseModels, preferredModel);
+
+  const errors: { model: string; error: string; status?: number }[] = [];
+  const attempted = new Set<string>();
+
+  const runCandidates = async (candidates: string[]): Promise<TierExecutionResult<T> | null> => {
+    for (let i = 0; i < candidates.length; i++) {
+      const model = candidates[i];
+      if (attempted.has(model)) continue;
+      attempted.add(model);
+
+      try {
+        console.log(`[ModelOrchestrator] Trying ${tierName} model (${attempted.size}): ${model}`);
+        const result = await fn(model);
+        return { result, modelUsed: model };
+      } catch (err: any) {
+        console.warn(`[ModelOrchestrator] Model ${model} in ${tierName} failed:`, err.message || err);
+        errors.push({
+          model,
+          error: err.message || String(err),
+          status: err.status || err.statusCode,
+        });
+
+        if (i < candidates.length - 1 && isFailoverCandidateError(err)) {
+          console.info(`[ModelOrchestrator] Cascading to next ${tierName} candidate: ${candidates[i + 1]}`);
+        }
+      }
+    }
+    return null;
+  };
+
+  const firstPass = await runCandidates(orderedModels);
+  if (firstPass) return firstPass;
+
+  // Auto-heal pass: if every candidate failed with 403/404, refresh live Google catalog + probes
+  // and immediately try any newly discovered working model(s).
+  const hitPermissionOrNotFound = errors.some((e) =>
+    isPermissionOrNotFoundError({ status: e.status, message: e.error })
+  );
+
+  if (tierKey && hitPermissionOrNotFound) {
+    try {
+      console.info(`[ModelOrchestrator] All cached ${tierName} candidates failed. Triggering live auto-heal refresh...`);
+      const freshSnapshot = await triggerModelRegistryRefresh();
+      const healedCandidates = (freshSnapshot.tiers[tierKey] || [])
+        .filter((m) => m.status !== 'quarantined' && !attempted.has(m.id))
+        .map((m) => m.id);
+
+      if (healedCandidates.length > 0) {
+        console.info(`[ModelOrchestrator] Auto-heal discovered ${healedCandidates.length} unattempted ${tierName} model(s):`, healedCandidates);
+        const healedPass = await runCandidates(healedCandidates);
+        if (healedPass) return healedPass;
+      }
+    } catch (healErr: any) {
+      console.warn('[ModelOrchestrator] Live auto-heal refresh failed:', healErr?.message || healErr);
+    }
+  }
+
+  const allPermissionDenied =
+    errors.length > 0 &&
+    errors.every((e) => {
+      const msg = (e.error || '').toLowerCase();
+      return e.status === 403 || msg.includes('permission denied') || msg.includes('forbidden');
+    });
+
+  const errorSummary = errors.map((e) => `[${e.model}: ${e.error}]`).join(', ');
+  if (allPermissionDenied) {
+    throw new Error(
+      `All available models in ${tierName} were denied by the Gemini API (403 Permission Denied). Your deployed environment's GEMINI_API_KEY in Settings > Secrets appears restricted or lacks Generative Language API / billing access. Details: ${errorSummary}`
+    );
+  }
+
   throw new Error(`All models in ${tierName} tier failed. Details: ${errorSummary}`);
 }

@@ -12,6 +12,9 @@ import {
   ScriptType,
   AspectRatio,
   Attachment,
+  WritingTone,
+  RegistrySnapshot,
+  ModelEntry,
   getDimensions
 } from './types';
 import { 
@@ -21,7 +24,9 @@ import {
   mergeAudioBlobs, 
   pcmToWav, 
   pcmToMp3, 
-  VOICE_PRESETS, 
+  VOICE_PRESETS,
+  WRITING_TONE_PRESETS,
+  DEFAULT_TEXT_MODEL,
   getStoredTextModel, 
   getStoredTtsModel, 
   setStoredTextModel, 
@@ -29,7 +34,12 @@ import {
   speakTextAloud,
   stopSpeechAloud,
   SUPPORTED_TEXT_MODELS,
-  SUPPORTED_TTS_MODELS
+  SUPPORTED_TTS_MODELS,
+  checkServerVoiceHealth,
+  ServerHealthResult,
+  fetchModelRegistry,
+  triggerModelRegistryRefresh,
+  subscribeToModelRegistry
 } from './services/geminiService';
 import { createVideoFromImagesAndAudio } from './services/videoService';
 import { AgentBadge } from './components/AgentBadge';
@@ -62,8 +72,65 @@ import {
   Loader2,
   Palette,
   Users,
-  Info
+  Info,
+  Feather,
+  RefreshCw,
+  AlertTriangle,
+  ShieldCheck
 } from 'lucide-react';
+
+const ART_STYLE_DISPLAY_OVERRIDES: Partial<Record<ArtStyle, string>> = {
+  [ArtStyle.CROSS_STITCH]: 'Cross-Stitch',
+  [ArtStyle.SCI_FI]: 'Sci-Fi',
+  [ArtStyle.SUMI_E_INK_WASH]: 'Sumi-e Ink Wash',
+  [ArtStyle.UKIYO_E]: 'Ukiyo-e',
+};
+
+const formatArtStyleLabel = (style: ArtStyle): string => {
+  if (ART_STYLE_DISPLAY_OVERRIDES[style]) {
+    return ART_STYLE_DISPLAY_OVERRIDES[style]!;
+  }
+  return style.replace(/_/g, ' ');
+};
+
+const SORTED_ART_STYLES: ArtStyle[] = [...Object.values(ArtStyle)].sort((a, b) =>
+  formatArtStyleLabel(a).localeCompare(formatArtStyleLabel(b), undefined, { sensitivity: 'base' })
+);
+
+const formatShortModelLabel = (modelId: string | null | undefined): string => {
+  if (!modelId || modelId === 'auto') return 'Auto';
+  const cleaned = modelId.replace(/^gemini-/i, '');
+  if (cleaned === '4-neon') return 'Neon';
+  if (cleaned === '4-hydrogen') return 'Hydrogen';
+  if (cleaned === '4-argon') return 'Argon';
+  if (cleaned === '4-carbon') return 'Carbon';
+  return cleaned
+    .split('-')
+    .map((part) => (part.toLowerCase() === 'tts' ? 'TTS' : /^\d/.test(part) ? part : part.charAt(0).toUpperCase() + part.slice(1)))
+    .join(' ');
+};
+
+const formatSyncTimestamp = (iso: string | null | undefined): string => {
+  if (!iso) return 'Pending...';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return 'Unknown';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 45) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+};
+
+const formatNextRunLabel = (iso: string | null | undefined): string => {
+  if (!iso) return 'Every 6h';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return 'Every 6h';
+  const diffMin = Math.max(1, Math.round((ts - Date.now()) / 60000));
+  if (diffMin < 60) return `in ${diffMin}m`;
+  const hrs = Math.floor(diffMin / 60);
+  const mins = diffMin % 60;
+  return mins > 0 ? `in ${hrs}h ${mins}m` : `in ${hrs}h`;
+};
 
 const getLoreDomain = (artStyle: ArtStyle) => {
   switch (artStyle) {
@@ -115,13 +182,21 @@ const getLoreDomain = (artStyle: ArtStyle) => {
     case ArtStyle.VECTOR_ART:
     case ArtStyle.ICONIC:
     case ArtStyle.ILLUSTRATOR:
+    case ArtStyle.FLAT_ILLUSTRATION:
+    case ArtStyle.ISOMETRIC:
+    case ArtStyle.MIDCENTURY_MODERN:
+    case ArtStyle.LOW_POLY:
+    case ArtStyle.VOXEL_ART:
+    case ArtStyle.POP_ART:
+    case ArtStyle.RISOGRAPH_PRINT:
+    case ArtStyle.SCREEN_PRINTING:
       return {
         researcherName: 'The Modern Expert',
         researchMsg: 'Synthesizing universal conceptual themes...',
         scholarName: 'The Linguist',
         translateMsg: (script: string) => `Translating concepts to ${script}...`,
-        stylistName: 'The Minimalist Designer',
-        styleMsg: 'Applying clean, modern geometry...',
+        stylistName: 'The Graphic Designer',
+        styleMsg: 'Applying crisp graphic geometry and color discipline...',
         abbotName: 'The Curator',
         abbotMsg: 'Approved.'
       };
@@ -129,40 +204,70 @@ const getLoreDomain = (artStyle: ArtStyle) => {
     case ArtStyle.GEOGLYPH_ART:
     case ArtStyle.AFRICAN_TRADITIONAL:
     case ArtStyle.POLYNESIAN_TATAU:
+    case ArtStyle.FOLK_ART:
+    case ArtStyle.BATIK:
+    case ArtStyle.TAPESTRY:
+    case ArtStyle.EMBROIDERY:
+    case ArtStyle.CROSS_STITCH:
+    case ArtStyle.FELT_ART:
+    case ArtStyle.NEEDLE_FELTING:
+    case ArtStyle.MOSAIC_TILE:
+    case ArtStyle.SHADOW_PUPPETRY:
       return {
-        researcherName: 'The Paleo-Anthropologist',
-        researchMsg: 'Analyzing ancient earthworks and indigenous traditions...',
+        researcherName: 'The Cultural Archivist',
+        researchMsg: 'Studying craft traditions and tactile folk motifs...',
         scholarName: 'The Anthropologist',
         translateMsg: (script: string) => `Interpreting symbols for ${script}...`,
-        stylistName: 'The Primitive Artisan',
-        styleMsg: 'Applying traditional and earth-pigment aesthetics...',
+        stylistName: 'The Master Craftsperson',
+        styleMsg: 'Applying handcrafted tactile & heritage aesthetics...',
         abbotName: 'The Elder',
-        abbotMsg: 'The ancestors have spoken.'
+        abbotMsg: 'Crafted with care.'
       };
     case ArtStyle.MEDIEVAL_ART:
     case ArtStyle.RENAISSANCE_ART:
     case ArtStyle.STAINED_GLASS:
     case ArtStyle.CHARCOAL_RENAISSANCE:
+    case ArtStyle.WOODCUT:
+    case ArtStyle.LINOCUT:
+    case ArtStyle.PEN_AND_INK:
+    case ArtStyle.CHARCOAL_SKETCH:
       return {
-        researcherName: 'The Medievalist',
-        researchMsg: 'Consulting illuminated manuscripts and frescoes...',
-        scholarName: 'The Latinist',
-        translateMsg: (script: string) => `Translating scrolls to ${script}...`,
-        stylistName: 'The Master Painter',
-        styleMsg: 'Applying classical European aesthetics...',
-        abbotName: 'The Bishop',
-        abbotMsg: 'Amen.'
+        researcherName: 'The Print & Manuscript Scholar',
+        researchMsg: 'Consulting archival plates, woodblocks, and folios...',
+        scholarName: 'The Historian',
+        translateMsg: (script: string) => `Translating primary texts to ${script}...`,
+        stylistName: 'The Master Printmaker',
+        styleMsg: 'Applying classical line, ink, and relief aesthetics...',
+        abbotName: 'The Curator',
+        abbotMsg: 'Plate approved.'
       };
     case ArtStyle.ART_NOUVEAU:
     case ArtStyle.WATERCOLOR:
     case ArtStyle.IMPRESSIONIST:
+    case ArtStyle.EXPRESSIONISM:
+    case ArtStyle.POINTILLISM:
+    case ArtStyle.GOUACHE_PAINTING:
+    case ArtStyle.PASTEL_DRAWING:
+    case ArtStyle.CHALK_ART:
+    case ArtStyle.CYANOTYPE:
+    case ArtStyle.DADAISM:
+    case ArtStyle.COLLAGE:
+    case ArtStyle.PHOTOMONTAGE:
+    case ArtStyle.ORIGAMI:
+    case ArtStyle.QUILLING:
+    case ArtStyle.PAPERCUT_LIGHTBOX:
+    case ArtStyle.TERRAZZO:
+    case ArtStyle.RESIN_ART:
+    case ArtStyle.STREET_ART:
+    case ArtStyle.GRAFFITI_MURAL:
+    case ArtStyle.STENCIL_ART:
       return {
         researcherName: 'The Art Historian',
-        researchMsg: 'Studying organic forms and impressionistic techniques...',
-        scholarName: 'The Symbolist',
-        translateMsg: (script: string) => `Adapting motifs for ${script}...`,
-        stylistName: 'The Decorative Artist',
-        styleMsg: 'Applying elegant and fluid aesthetics...',
+        researchMsg: 'Studying expressive fine-art and studio techniques...',
+        scholarName: 'The Critic',
+        translateMsg: (script: string) => `Adapting copy for ${script}...`,
+        stylistName: 'The Studio Artist',
+        styleMsg: 'Applying medium-true pigment and surface textures...',
         abbotName: 'The Aesthetician',
         abbotMsg: 'Exquisite.'
       };
@@ -182,14 +287,15 @@ const getLoreDomain = (artStyle: ArtStyle) => {
     case ArtStyle.MANGA:
     case ArtStyle.MANGA_MODERN:
     case ArtStyle.UKIYO_E:
+    case ArtStyle.SUMI_E_INK_WASH:
     case ArtStyle.JAPANESE_IREZUMI:
       return {
         researcherName: 'The Sensei',
         researchMsg: 'Consulting Japanese visual traditions...',
         scholarName: 'The Translator',
         translateMsg: (script: string) => `Localizing text to ${script}...`,
-        stylistName: 'The Mangaka',
-        styleMsg: 'Applying Japanese ink and screentone aesthetics...',
+        stylistName: 'The Master Ink Artist',
+        styleMsg: 'Applying Japanese ink and woodblock aesthetics...',
         abbotName: 'The Editor',
         abbotMsg: 'Subarashii.'
       };
@@ -271,6 +377,7 @@ export default function App() {
   const [textModelOverride, setTextModelOverride] = useState<string>('');
   const [ttsModelOverride, setTtsModelOverride] = useState<string>('');
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>(AspectRatio.PORTRAIT_3_4);
+  const [writingTone, setWritingTone] = useState<WritingTone>(WritingTone.DOCUMENTARY);
   const [input, setInput] = useState('');
   const [attachment, setAttachment] = useState<Attachment & { name: string } | null>(null);
   
@@ -284,6 +391,13 @@ export default function App() {
   const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
   const [audioProgressText, setAudioProgressText] = useState<string | null>(null);
   const [audioErrorMessage, setAudioErrorMessage] = useState<string | null>(null);
+  const [isTestingVoiceConnection, setIsTestingVoiceConnection] = useState(false);
+  const [voiceHealthResult, setVoiceHealthResult] = useState<ServerHealthResult | null>(null);
+  const [voiceHealthError, setVoiceHealthError] = useState<string | null>(null);
+  const [modelRegistry, setModelRegistry] = useState<RegistrySnapshot | null>(null);
+  const [isRefreshingModels, setIsRefreshingModels] = useState(false);
+  const [registryError, setRegistryError] = useState<string | null>(null);
+  const [renderError, setRenderError] = useState<string | null>(null);
   const [isGeneratingVideo, setIsGeneratingVideo] = useState(false);
   const [videoStatus, setVideoStatus] = useState<string | null>(null);
   const [videoVisualMode, setVideoVisualMode] = useState<'master' | 'bg_only'>('master');
@@ -366,6 +480,20 @@ export default function App() {
           }
         }, 400);
       }
+    }
+  };
+
+  const handleTestVoiceConnection = async () => {
+    setIsTestingVoiceConnection(true);
+    setVoiceHealthError(null);
+    try {
+      const result = await checkServerVoiceHealth(true);
+      setVoiceHealthResult(result);
+    } catch (err: any) {
+      setVoiceHealthResult(null);
+      setVoiceHealthError(err?.message || 'Unable to reach server diagnostic endpoint.');
+    } finally {
+      setIsTestingVoiceConnection(false);
     }
   };
 
@@ -1052,7 +1180,51 @@ export default function App() {
     setTextModelOverride(getStoredTextModel());
     setTtsModelOverride(getStoredTtsModel());
     setIsInitializing(false);
+
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = subscribeToModelRegistry((snap) => {
+      if (!cancelled) setModelRegistry(snap);
+    });
+
+    const syncRegistry = async (attempt: number) => {
+      try {
+        const snap = await fetchModelRegistry();
+        if (cancelled) return;
+        setModelRegistry(snap);
+        setRegistryError(null);
+        // If server boot probe is still completing, poll quietly a few times so UI snaps to verified state
+        if (snap.isRefreshing && attempt < 5) {
+          pollTimer = setTimeout(() => syncRegistry(attempt + 1), 2500);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setRegistryError(err?.message || 'Unable to fetch live model registry.');
+        }
+      }
+    };
+
+    syncRegistry(0);
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
+      unsubscribe();
+    };
   }, []);
+
+  const handleRefreshModelRegistry = async () => {
+    setIsRefreshingModels(true);
+    setRegistryError(null);
+    try {
+      const snap = await triggerModelRegistryRefresh();
+      setModelRegistry(snap);
+    } catch (err: any) {
+      setRegistryError(err?.message || 'Failed to refresh live model catalog.');
+    } finally {
+      setIsRefreshingModels(false);
+    }
+  };
 
   const handleVoiceChange = (newVoiceId: string) => {
     setVoiceName(newVoiceId);
@@ -1199,7 +1371,7 @@ export default function App() {
 
     // 3. Style & Iconography
     let styleLog = domain.styleMsg;
-    let symbolLog = `Manifesting ${artStyle.replace(/_/g, ' ').toLowerCase()} iconography...`;
+    let symbolLog = `Manifesting ${formatArtStyleLabel(artStyle).toLowerCase()} iconography...`;
     
     if (isNarrative) {
       styleLog = 'Designing visual brochure layout...';
@@ -1218,7 +1390,7 @@ export default function App() {
     updateAgent(AgentType.COMPOSITOR, 'completed', 'Aesthetic balance achieved.');
 
     // 4. Creation (Common - Both use Artisan for Background)
-    let artisanLog = `Generating ${artStyle.replace(/_/g, ' ').toLowerCase()} background...`;
+    let artisanLog = `Generating ${formatArtStyleLabel(artStyle).toLowerCase()} background...`;
     if (isNarrative) artisanLog = 'Generating Scene Backgrounds...';
 
     updateAgent(AgentType.ARTISAN, 'active', artisanLog);
@@ -1251,10 +1423,11 @@ export default function App() {
 
   const handleRender = async () => {
     if (!input && !attachment) {
-      alert("Please provide a topic or file.");
+      setRenderError("Please enter a topic or upload a source file before generating.");
       return;
     }
 
+    setRenderError(null);
     setIsLoading(true);
     setCurrentDiagrams([]);
     setCurrentSlideIndex(0);
@@ -1264,22 +1437,27 @@ export default function App() {
       
       let apiPromise;
       if (isNarrative) {
-        apiPromise = generateSlideDeck(input, artStyle, script, aspectRatio, attachment || undefined);
+        apiPromise = generateSlideDeck(input, artStyle, script, aspectRatio, attachment || undefined, writingTone);
       } else {
-        apiPromise = generateDiagram(input, artStyle, script, aspectRatio, attachment || undefined).then(d => [d]);
+        apiPromise = generateDiagram(input, artStyle, script, aspectRatio, attachment || undefined, writingTone).then(d => [d]);
       }
       
       const [result] = await Promise.all([apiPromise, simulationPromise]);
       setCurrentDiagrams(result);
+      // Quietly refresh cached registry state to reflect live verified models
+      fetchModelRegistry().catch(() => {});
 
     } catch (error: any) {
       console.error(error);
       let errorMessage = error.message || "Unknown error";
       
-      if (errorMessage.includes("403") || errorMessage.includes("Forbidden") || errorMessage.includes("PERMISSION_DENIED")) {
-        errorMessage = "Access denied (403). Please verify the app's API key in Settings > Secrets.";
+      if (
+        (errorMessage.includes("403") || errorMessage.includes("Forbidden") || errorMessage.includes("PERMISSION_DENIED") || errorMessage.toLowerCase().includes("permission denied")) &&
+        !errorMessage.includes("Settings > Secrets")
+      ) {
+        errorMessage = "Access denied (403) across available models. Please verify the app's GEMINI_API_KEY and billing/API enablement in Settings > Secrets.";
       } else if (errorMessage.includes("429") || errorMessage.includes("RESOURCE_EXHAUSTED")) {
-        errorMessage = "Quota or rate limit reached. Please wait a moment or check Settings > Secrets.";
+        errorMessage = "Quota or rate limit reached across available models. Please wait a moment or check Settings > Secrets.";
       }
       
       setAgents(prev => prev.map(a => 
@@ -1288,7 +1466,8 @@ export default function App() {
           : a
       ));
 
-      alert(`The Scribe encountered an obstacle: ${errorMessage}`);
+      setRenderError(errorMessage);
+      fetchModelRegistry().catch(() => {});
     } finally {
       setIsLoading(false);
     }
@@ -1340,22 +1519,59 @@ export default function App() {
         </div>
 
         <div className="flex items-center space-x-4 sm:space-x-6 w-full sm:w-auto justify-between sm:justify-end flex-wrap gap-y-4">
-           {/* Utility Portals */}
+           {/* Utility Portals + Live Auto-Updated Model Badge */}
            <div className="flex items-center gap-2 pr-3 sm:pr-4 border-r border-rattanakosin-800">
              <button 
                onClick={() => setShowCollaboratorsModal(true)}
-               className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-rattanakosin-900 hover:bg-rattanakosin-gold/15 flex items-center justify-center border border-rattanakosin-gold/30 transition-colors cursor-pointer"
+               className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-rattanakosin-900 hover:bg-rattanakosin-gold/15 flex items-center justify-center border border-rattanakosin-gold/30 transition-colors cursor-pointer"
                title="Authors & Collaborators"
              >
-               <Users className="w-5 h-5 sm:w-6 sm:h-6 text-rattanakosin-gold" />
+               <Users className="w-5 h-5 text-rattanakosin-gold" />
              </button>
-             <button 
-               onClick={() => setShowSettingsModal(true)}
-               className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-rattanakosin-900 flex items-center justify-center border border-rattanakosin-gold/30 hover:bg-rattanakosin-gold/15 transition-colors cursor-pointer"
-               title="Model Overrides & Settings"
-             >
-               <Settings className="w-5 h-5 sm:w-6 sm:h-6 text-rattanakosin-gold" />
-             </button>
+             {(() => {
+               const syncing = isRefreshingModels || Boolean(modelRegistry?.isRefreshing);
+               const allBlocked = Boolean(modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked));
+               const activeTextId =
+                 textModelOverride && textModelOverride !== 'auto'
+                   ? textModelOverride
+                   : modelRegistry?.activeDefaults.text || 'gemini-4-neon';
+               const activeEntry = modelRegistry?.tiers.text.find((m) => m.id === activeTextId);
+               const isVerified = activeEntry?.status === 'verified';
+               const dotColor = allBlocked
+                 ? 'bg-red-400'
+                 : syncing
+                 ? 'bg-amber-400 animate-pulse'
+                 : isVerified
+                 ? 'bg-emerald-400'
+                 : 'bg-amber-300/80';
+               const badgeText = allBlocked
+                 ? 'Key Blocked'
+                 : syncing
+                 ? 'Syncing...'
+                 : `${formatShortModelLabel(activeTextId)}${!textModelOverride || textModelOverride === 'auto' ? ' · Auto' : ''}`;
+               return (
+                 <button
+                   type="button"
+                   onClick={() => setShowSettingsModal(true)}
+                   className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-full flex items-center gap-2 border transition-colors cursor-pointer ${
+                     allBlocked
+                       ? 'bg-red-950/70 border-red-500/50 hover:bg-red-950 text-red-200'
+                       : 'bg-rattanakosin-900 border-rattanakosin-gold/30 hover:bg-rattanakosin-gold/15 text-rattanakosin-gold'
+                   }`}
+                   title={
+                     allBlocked
+                       ? 'All models denied by API key — open Model Config for details'
+                       : `Active model: ${activeTextId} (${isVerified ? 'Live Verified' : 'Auto-Managed'}). Click to open Model Config.`
+                   }
+                 >
+                   <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
+                   <span className="text-[11px] sm:text-xs font-mono font-semibold whitespace-nowrap hidden md:inline">
+                     {badgeText}
+                   </span>
+                   <Settings className="w-4 h-4 shrink-0 opacity-85" />
+                 </button>
+               );
+             })()}
            </div>
            {/* Generation Mode Selector */}
            <div className="flex bg-rattanakosin-900/50 p-1 sm:p-1.5 rounded-full border border-rattanakosin-gold/30">
@@ -1399,7 +1615,7 @@ export default function App() {
              </div>
            </div>
 
-           {/* Art Style Selector */}
+           {/* Art Style Selector (Alphabetical) */}
            <div className="relative">
              <label htmlFor="artStyleSelect" className="sr-only">Art Style</label>
              <select
@@ -1409,9 +1625,9 @@ export default function App() {
                onChange={(e) => handleArtStyleChange(e.target.value as ArtStyle)}
                className={`appearance-none bg-rattanakosin-900/50 border border-rattanakosin-gold/30 text-rattanakosin-gold text-xs sm:text-sm font-bold px-4 sm:px-6 py-2 sm:py-3 pr-8 sm:pr-10 rounded-full focus:outline-none focus:ring-2 focus:ring-rattanakosin-600 transition-all cursor-pointer shadow-lg uppercase`}
              >
-               {Object.values(ArtStyle).map((style) => (
+               {SORTED_ART_STYLES.map((style) => (
                  <option key={style} value={style} className="bg-[#120a02] text-rattanakosin-50 uppercase">
-                   {style.replace(/_/g, ' ')}
+                   {formatArtStyleLabel(style)}
                  </option>
                ))}
              </select>
@@ -1433,7 +1649,7 @@ export default function App() {
             <div className="flex items-center justify-between mb-4">
               <h2 className={`text-lg font-bold flex items-center gap-2 text-rattanakosin-gold font-display capitalize`}>
                 <Sparkles className="w-5 h-5" />
-                {generationMode === GenerationMode.STUDIO ? `${artStyle.replace(/_/g, ' ').toLowerCase()} Studio` : 'Narrative Studio'}
+                {generationMode === GenerationMode.STUDIO ? `${formatArtStyleLabel(artStyle).toLowerCase()} Studio` : 'Narrative Studio'}
               </h2>
               {input.length > 0 && (
                 <button onClick={clearInput} className="text-xs opacity-50 hover:opacity-100 hover:text-red-500 transition-colors">
@@ -1485,6 +1701,31 @@ export default function App() {
                          r === AspectRatio.LANDSCAPE_4_3 ? 'Landscape (4:3)' :
                          r === AspectRatio.PORTRAIT_9_16 ? 'Portrait (9:16)' :
                          r === AspectRatio.LANDSCAPE_16_9 ? 'Landscape (16:9)' : r}
+                      </option>
+                    ))}
+                 </select>
+                 <div className={`absolute right-3 top-3 pointer-events-none opacity-50 text-rattanakosin-gold`}>
+                    ▼
+                 </div>
+               </div>
+            </div>
+
+            {/* WRITING STYLE / EDITORIAL VOICE SELECTOR */}
+            <div className="mb-4">
+               <label htmlFor="writingToneSelect" className={`block text-xs font-bold uppercase tracking-wider mb-2 flex items-center gap-2 text-rattanakosin-100/50`}>
+                 <Feather className="w-3 h-3" /> Writing Style
+               </label>
+               <div className="relative">
+                 <select
+                    id="writingToneSelect"
+                    name="writingToneSelect"
+                    value={writingTone}
+                    onChange={(e) => setWritingTone(e.target.value as WritingTone)}
+                    className={`w-full p-3 rounded-xl appearance-none text-sm font-medium focus:outline-none focus:ring-2 transition-all cursor-pointer bg-[#120a02] border border-rattanakosin-900 text-rattanakosin-50 focus:ring-rattanakosin-600 hover:bg-rattanakosin-900/40 shadow-lg`}
+                 >
+                    {Object.values(WritingTone).map((tone) => (
+                      <option key={tone} value={tone} className="bg-[#120a02] text-rattanakosin-50">
+                        {WRITING_TONE_PRESETS[tone].label}
                       </option>
                     ))}
                  </select>
@@ -1714,6 +1955,47 @@ export default function App() {
 
           {/* Right Panel */}
         <div className="lg:col-span-8 flex flex-col min-h-0">
+          {renderError && (
+            <div className="mb-4 p-4 rounded-xl bg-red-950/75 border border-red-600/50 text-red-100 shadow-lg space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="text-xs font-bold uppercase tracking-wider text-red-300">Generation Obstacle</p>
+                    <p className="text-xs sm:text-sm leading-relaxed text-red-100/90">{renderError}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRenderError(null)}
+                  className="p-1 rounded-lg hover:bg-red-900/60 text-red-300 hover:text-white transition-colors cursor-pointer shrink-0"
+                  aria-label="Dismiss error"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pl-7">
+                <button
+                  type="button"
+                  onClick={handleRefreshModelRegistry}
+                  disabled={isRefreshingModels}
+                  className="px-3 py-1.5 rounded-lg bg-[#1a1005] border border-rattanakosin-gold/40 hover:border-rattanakosin-gold text-rattanakosin-gold text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingModels ? 'animate-spin' : ''}`} />
+                  <span>{isRefreshingModels ? 'Probing Live Models...' : 'Refresh & Auto-Heal Models'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSettingsModal(true)}
+                  className="px-3 py-1.5 rounded-lg bg-red-900/50 hover:bg-red-900/80 border border-red-500/40 text-red-100 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Open Model Config</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* SLIDE CONTROLS */}
           {currentDiagrams.length > 1 && (
             <div className="flex items-center justify-between mb-4 px-4 py-2 rounded-xl bg-black/10 backdrop-blur-sm border border-white/10">
@@ -1904,14 +2186,34 @@ export default function App() {
                       <p className="text-[10px] sm:text-xs font-bold text-rattanakosin-100/40 uppercase tracking-tighter">Media & Audio</p>
                       <div className="flex flex-col gap-2">
                         {audioErrorMessage && (
-                          <div className="p-3 bg-red-950/80 border border-red-700/60 rounded-lg text-xs text-red-200 flex items-start justify-between gap-2 shadow-inner">
-                            <span className="leading-relaxed">{audioErrorMessage}</span>
-                            <button 
-                              onClick={() => setAudioErrorMessage(null)} 
-                              className="text-red-400 hover:text-white font-bold text-xs uppercase underline shrink-0 ml-2"
-                            >
-                              Dismiss
-                            </button>
+                          <div className="p-3 bg-red-950/80 border border-red-700/60 rounded-lg text-xs text-red-200 space-y-2.5 shadow-inner">
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="leading-relaxed">{audioErrorMessage}</span>
+                              <button 
+                                onClick={() => setAudioErrorMessage(null)} 
+                                className="text-red-300 hover:text-white font-bold text-xs underline shrink-0 ml-2 cursor-pointer"
+                              >
+                                Dismiss
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-red-800/50">
+                              <button
+                                type="button"
+                                onClick={toggleSpeakAloud}
+                                className="px-2.5 py-1.5 rounded bg-amber-600/25 hover:bg-amber-600/40 border border-amber-500/50 text-amber-100 font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                              >
+                                <Volume2 className="w-3.5 h-3.5 text-amber-300" />
+                                <span>{isSpeakingAloud ? 'Stop Live Voice' : 'Use Live Voice'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setShowSettingsModal(true)}
+                                className="px-2.5 py-1.5 rounded bg-black/40 hover:bg-black/60 border border-red-700/50 text-red-100 font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                              >
+                                <Settings className="w-3.5 h-3.5 text-red-300" />
+                                <span>Open Model Config</span>
+                              </button>
+                            </div>
                           </div>
                         )}
 
@@ -2188,10 +2490,10 @@ export default function App() {
       {/* Advanced Settings Modal */}
       {showSettingsModal && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm">
-          <div className="relative w-full max-w-xl p-6 sm:p-8 rounded-2xl bg-[#1e1205] border border-rattanakosin-gold/30 shadow-2xl text-left space-y-6 max-h-[90vh] overflow-y-auto">
+          <div className="relative w-full max-w-2xl p-6 sm:p-8 rounded-2xl bg-[#1e1205] border border-rattanakosin-gold/30 shadow-2xl text-left space-y-6 max-h-[90vh] overflow-y-auto">
             <button 
               onClick={() => {
-                setStoredTextModel(textModelOverride || 'gemini-4-hydrogen');
+                setStoredTextModel(textModelOverride || DEFAULT_TEXT_MODEL);
                 setStoredTtsModel(ttsModelOverride || 'auto');
                 setShowSettingsModal(false);
               }}
@@ -2205,83 +2507,207 @@ export default function App() {
                 <Settings className="w-8 h-8 text-rattanakosin-gold" />
               </div>
               <div>
-                <h2 className="text-xl sm:text-2xl font-bold font-display text-rattanakosin-gold tracking-tight">Model Config</h2>
-                <p className="text-[10px] sm:text-xs uppercase tracking-widest text-rattanakosin-100/50 font-mono">Semantic Capability Tiers & Engine Overrides</p>
+                <h2 className="text-xl sm:text-2xl font-bold font-display text-rattanakosin-gold tracking-tight">Model Config & Auto-Updater</h2>
+                <p className="text-[10px] sm:text-xs uppercase tracking-widest text-rattanakosin-100/50 font-mono">Live Catalog Discovery · 6-Hour Scheduler · Permission Quarantine</p>
               </div>
             </div>
 
             <div className="space-y-6">
+              {/* Auto-Updater Live Status Panel */}
+              <div className={`p-4 rounded-xl border space-y-3 ${
+                modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked)
+                  ? 'bg-red-950/50 border-red-600/50'
+                  : 'bg-[#120a02] border-rattanakosin-gold/25'
+              }`}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    {modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked) ? (
+                      <AlertTriangle className="w-5 h-5 text-red-400 shrink-0" />
+                    ) : (
+                      <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0" />
+                    )}
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs sm:text-sm font-bold text-rattanakosin-gold uppercase tracking-wider">
+                          Self-Healing Model Registry
+                        </span>
+                        <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono uppercase ${
+                          isRefreshingModels || modelRegistry?.isRefreshing
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked)
+                            ? 'bg-red-500/20 text-red-300'
+                            : 'bg-emerald-500/20 text-emerald-300'
+                        }`}>
+                          {isRefreshingModels || modelRegistry?.isRefreshing
+                            ? 'Probing...'
+                            : modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked)
+                            ? 'Key Blocked'
+                            : 'Auto-Synced'}
+                        </span>
+                      </div>
+                      <p className="text-[10px] sm:text-[11px] font-mono text-rattanakosin-100/60 mt-0.5">
+                        Synced: {formatSyncTimestamp(modelRegistry?.lastUpdatedAt)} · Next check: {formatNextRunLabel(modelRegistry?.nextScheduledRefreshAt)} · Env: {modelRegistry?.environment || 'loading'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleRefreshModelRegistry}
+                    disabled={isRefreshingModels || Boolean(modelRegistry?.isRefreshing)}
+                    className="px-3.5 py-2 rounded-lg bg-rattanakosin-900 hover:bg-rattanakosin-gold/15 border border-rattanakosin-gold/40 text-rattanakosin-gold text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingModels || modelRegistry?.isRefreshing ? 'animate-spin' : ''}`} />
+                    <span>{isRefreshingModels || modelRegistry?.isRefreshing ? 'Refreshing & Probing...' : 'Refresh & Verify Now'}</span>
+                  </button>
+                </div>
+
+                {modelRegistry && (
+                  <div className="grid grid-cols-3 gap-2 pt-1 text-[10px] font-mono">
+                    {([
+                      { key: 'text' as const, label: 'Text Tier' },
+                      { key: 'image' as const, label: 'Image Tier' },
+                      { key: 'tts' as const, label: 'Voice Tier' },
+                    ]).map(({ key, label }) => {
+                      const list = modelRegistry.tiers[key] || [];
+                      const verified = list.filter((m) => m.status === 'verified').length;
+                      const blocked = list.filter((m) => m.status === 'quarantined').length;
+                      const activeId = modelRegistry.activeDefaults[key];
+                      return (
+                        <div key={key} className="p-2.5 rounded-lg bg-black/30 border border-rattanakosin-gold/10 space-y-1">
+                          <div className="text-rattanakosin-gold/70 uppercase tracking-wider">{label}</div>
+                          <div className="text-rattanakosin-50 font-semibold truncate" title={activeId || 'None available'}>
+                            {activeId ? formatShortModelLabel(activeId) : 'None available'}
+                          </div>
+                          <div className="flex items-center gap-2 text-[9px]">
+                            <span className="text-emerald-400">{verified} ok</span>
+                            {blocked > 0 && <span className="text-red-400">{blocked} blocked</span>}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {registryError && (
+                  <p className="text-xs text-red-300 font-mono">{registryError}</p>
+                )}
+
+                {modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked) && (
+                  <div className="p-3.5 rounded-lg bg-red-950/85 border border-red-500/50 text-xs text-red-100 leading-relaxed space-y-2.5">
+                    {!modelRegistry.hasApiKey ? (
+                      <p>
+                        Server secret <code className="font-mono text-red-200">GEMINI_API_KEY</code> is missing in this environment. Add it in <strong>Settings &gt; Secrets</strong> and republish.
+                      </p>
+                    ) : (
+                      <>
+                        <p className="font-semibold text-red-200">
+                          Google Cloud returned <code className="font-mono">403 Permission denied (ACCESS_DENIED)</code> across all Gemini models.
+                        </p>
+                        <p className="text-red-100/90">
+                          In Google Cloud Console, <strong>Gemini API</strong> and <strong>Agent Platform API</strong> require a <strong>Service Account-bound Authorisation Key (Auth Key)</strong> and cannot be bundled on the same restricted Standard API key as <em>Blogger, Cloud Storage, or Cloud Text-to-Speech</em>.
+                        </p>
+                        <details className="rounded-lg bg-black/35 border border-red-400/25 p-2.5 text-[11px]">
+                          <summary className="cursor-pointer font-bold text-rattanakosin-gold select-none">
+                            View Step-by-Step Cloud Console &amp; Branding Setup Checklist
+                          </summary>
+                          <div className="mt-2.5 space-y-2 text-rattanakosin-100/85">
+                            <div>
+                              <span className="font-bold text-rattanakosin-gold">1. Separate Your Standard Key:</span> On your existing key (e.g. <code className="font-mono">antigravity-api</code>), click <strong>Remove APIs requiring auth keys</strong> so it only restricts standard APIs (Blogger, Cloud TTS, Cloud STT, Cloud Storage), then click <strong>Rotate key</strong> and <strong>Save</strong>.
+                            </div>
+                            <div>
+                              <span className="font-bold text-rattanakosin-gold">2. Create a Dedicated Gemini Auth Key:</span> In <strong>APIs &amp; Services &rarr; Credentials &rarr; + Create credentials &rarr; API key</strong>, select <strong>ONLY Gemini API</strong> (and Agent Platform API if needed) under API restrictions. When only those are selected, the <strong>Bind to a service account</strong> dropdown appears. Bind your service account, save, and paste that new key into <strong>AI Studio &rarr; Settings &rarr; Secrets &rarr; GEMINI_API_KEY</strong>.
+                            </div>
+                            <div>
+                              <span className="font-bold text-rattanakosin-gold">3. Multi-App OAuth Branding Page Tip:</span> Google Cloud has one OAuth Branding screen per project (only shown for &ldquo;Sign in with Google&rdquo;). Set <strong>App name</strong> to your umbrella studio brand (e.g. <em>Buddha Magic Multimedia &amp; Publications</em>), use top-level <strong>Authorised domains</strong> (<code className="font-mono">ai.studio</code>, <code className="font-mono">run.app</code>, <code className="font-mono">firebaseapp.com</code>, <code className="font-mono">buddhamagic.net</code>, <code className="font-mono">ajarnspencer.com</code>), and fix any typo in <strong>Developer contact information</strong> (<code className="font-mono">ajarnspencer@gmail.com</code>).
+                            </div>
+                          </div>
+                        </details>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Text & Logic Model Selection */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <label className="block text-xs sm:text-sm font-bold uppercase tracking-wider text-rattanakosin-gold">Text & Logic Model (Brain)</label>
-                  <span className="text-[10px] font-mono text-amber-400/80">Active: {textModelOverride || 'gemini-4-hydrogen'}</span>
+                  <span className="text-[10px] font-mono text-amber-400/80">
+                    Active: {!textModelOverride || textModelOverride === 'auto' ? `Auto (${modelRegistry?.activeDefaults.text || 'verifying'})` : textModelOverride}
+                  </span>
                 </div>
                 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setTextModelOverride('gemini-4-hydrogen')}
-                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                      textModelOverride === 'gemini-4-hydrogen' || !textModelOverride
+                    onClick={() => setTextModelOverride('auto')}
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer sm:col-span-2 ${
+                      textModelOverride === 'auto' || !textModelOverride
                         ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
                         : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-rattanakosin-gold">Gemini 4 Hydrogen</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-green-500/20 text-green-300 font-mono">Recommended</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-rattanakosin-gold">Smart Auto-Managed (Best Verified Quality + Auto-Heal)</span>
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono shrink-0">Recommended</span>
                     </div>
-                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">Fast, capable Gemini 4 Flash for crisp diagrams and narrative synthesis.</p>
+                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">
+                      Automatically routes to the highest-quality live-verified model ({modelRegistry?.activeDefaults.text || 'discovering...'}) and quarantines blocked models.
+                    </p>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setTextModelOverride('gemini-4-argon')}
-                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                      textModelOverride === 'gemini-4-argon'
-                        ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
-                        : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-rattanakosin-gold">Gemini 4 Argon</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono">Complex Logic</span>
-                    </div>
-                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">Flagship reasoning model for intricate scholarly & multi-step tasks.</p>
-                  </button>
+                  {(modelRegistry?.tiers.text.length
+                    ? modelRegistry.tiers.text.slice(0, 8)
+                    : SUPPORTED_TEXT_MODELS.filter((m) => m.id !== 'auto').map((m): ModelEntry => ({
+                        id: m.id,
+                        displayName: m.name.split(' (')[0],
+                        description: m.name,
+                        tier: 'text',
+                        status: 'unverified',
+                        source: 'baseline',
+                        qualityRank: 0,
+                        lastCheckedAt: null,
+                      }))
+                  ).map((entry) => {
+                    const isSelected = textModelOverride === entry.id;
+                    const statusBadge =
+                      entry.status === 'verified'
+                        ? { label: 'Verified', cls: 'bg-emerald-500/20 text-emerald-300' }
+                        : entry.status === 'quarantined'
+                        ? { label: 'Quarantined', cls: 'bg-red-500/20 text-red-300' }
+                        : entry.status === 'rate_limited'
+                        ? { label: 'Rate Limited', cls: 'bg-amber-500/20 text-amber-300' }
+                        : { label: 'Ready', cls: 'bg-rattanakosin-gold/15 text-rattanakosin-gold/80' };
 
-                  <button
-                    type="button"
-                    onClick={() => setTextModelOverride('gemini-4-carbon')}
-                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                      textModelOverride === 'gemini-4-carbon'
-                        ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
-                        : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-rattanakosin-gold">Gemini 4 Carbon</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 font-mono">Deep Reasoning</span>
-                    </div>
-                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">Maximum reasoning depth for philosophical & architectural design.</p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setTextModelOverride('gemini-3.8-flash')}
-                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                      textModelOverride === 'gemini-3.8-flash'
-                        ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
-                        : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-rattanakosin-gold">Gemini 3.8 Flash</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-mono">Fallback</span>
-                    </div>
-                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">Reliable fast multimodal synthesis and SVG composition.</p>
-                  </button>
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => setTextModelOverride(entry.id)}
+                        className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
+                            : entry.status === 'quarantined'
+                            ? 'bg-[#120a02]/60 border-red-900/50 opacity-70 hover:opacity-100'
+                            : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-rattanakosin-gold truncate">{entry.displayName}</span>
+                          <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${statusBadge.cls}`}>
+                            {statusBadge.label}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-rattanakosin-100/50 mt-0.5 truncate">{entry.id}</p>
+                        {entry.status === 'quarantined' && entry.lastError ? (
+                          <p className="text-[10px] text-red-300/80 mt-1 line-clamp-2">{entry.lastError}</p>
+                        ) : entry.description ? (
+                          <p className="text-[10px] text-rattanakosin-100/60 mt-1 line-clamp-2">{entry.description}</p>
+                        ) : null}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 <div className="pt-1">
@@ -2290,7 +2716,7 @@ export default function App() {
                     value={textModelOverride}
                     onChange={(e) => setTextModelOverride(e.target.value)}
                     className="w-full px-4 py-2.5 rounded-xl bg-[#120a02] border border-rattanakosin-900 text-rattanakosin-50 focus:outline-none focus:ring-2 focus:ring-rattanakosin-gold font-mono text-xs sm:text-sm"
-                    placeholder="Custom model ID (e.g. gemini-4-hydrogen)"
+                    placeholder="Custom model ID or 'auto'"
                   />
                 </div>
               </div>
@@ -2299,7 +2725,9 @@ export default function App() {
               <div className="space-y-3 border-t border-rattanakosin-gold/10 pt-4">
                 <div className="flex items-center justify-between">
                   <label className="block text-xs sm:text-sm font-bold uppercase tracking-wider text-rattanakosin-gold">Speech & Audio Engine (Voice)</label>
-                  <span className="text-[10px] font-mono text-amber-400/80">Active: {ttsModelOverride || 'auto'}</span>
+                  <span className="text-[10px] font-mono text-amber-400/80">
+                    Active: {!ttsModelOverride || ttsModelOverride === 'auto' ? `Auto (${modelRegistry?.activeDefaults.tts || 'verifying'})` : ttsModelOverride}
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -2314,42 +2742,62 @@ export default function App() {
                   >
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-rattanakosin-gold">Smart Adaptive Cloud TTS (Auto Failover)</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-green-500/20 text-green-300 font-mono">Recommended</span>
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono">Recommended</span>
                     </div>
-                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">Prioritizes Gemini 3.8 Flash Lite TTS with automatic failover to Gemini 3.8 Flash TTS.</p>
+                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">
+                      Automatically picks the highest-quality live-verified speech model and skips any blocked endpoints.
+                    </p>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setTtsModelOverride('gemini-3.8-flash-lite-tts')}
-                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                      ttsModelOverride === 'gemini-3.8-flash-lite-tts'
-                        ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
-                        : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-rattanakosin-gold">Gemini 3.8 Flash Lite TTS</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 font-mono">Fast</span>
-                    </div>
-                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">Low-latency, high-efficiency speech synthesis.</p>
-                  </button>
+                  {(modelRegistry?.tiers.tts.length
+                    ? modelRegistry.tiers.tts
+                    : SUPPORTED_TTS_MODELS.filter((m) => m.id !== 'auto').map((m): ModelEntry => ({
+                        id: m.id,
+                        displayName: m.name.split(' (')[0],
+                        description: m.name,
+                        tier: 'tts',
+                        status: 'unverified',
+                        source: 'baseline',
+                        qualityRank: 0,
+                        lastCheckedAt: null,
+                      }))
+                  ).map((entry) => {
+                    const isSelected = ttsModelOverride === entry.id;
+                    const statusBadge =
+                      entry.status === 'verified'
+                        ? { label: 'Verified', cls: 'bg-emerald-500/20 text-emerald-300' }
+                        : entry.status === 'quarantined'
+                        ? { label: 'Quarantined', cls: 'bg-red-500/20 text-red-300' }
+                        : { label: 'Ready', cls: 'bg-rattanakosin-gold/15 text-rattanakosin-gold/80' };
 
-                  <button
-                    type="button"
-                    onClick={() => setTtsModelOverride('gemini-3.8-flash-tts')}
-                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                      ttsModelOverride === 'gemini-3.8-flash-tts'
-                        ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
-                        : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-rattanakosin-gold">Gemini 3.8 Flash TTS</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono">Expressive</span>
-                    </div>
-                    <p className="text-[10px] text-rattanakosin-100/60 mt-1">Flagship voice design & expressive narrative pacing.</p>
-                  </button>
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => setTtsModelOverride(entry.id)}
+                        className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
+                            : entry.status === 'quarantined'
+                            ? 'bg-[#120a02]/60 border-red-900/50 opacity-70 hover:opacity-100'
+                            : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-rattanakosin-gold truncate">{entry.displayName}</span>
+                          <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${statusBadge.cls}`}>
+                            {statusBadge.label}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-rattanakosin-100/50 mt-0.5 truncate">{entry.id}</p>
+                        {entry.status === 'quarantined' && entry.lastError ? (
+                          <p className="text-[10px] text-red-300/80 mt-1 line-clamp-2">{entry.lastError}</p>
+                        ) : entry.description ? (
+                          <p className="text-[10px] text-rattanakosin-100/60 mt-1 line-clamp-2">{entry.description}</p>
+                        ) : null}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 <div className="pt-1">
@@ -2362,12 +2810,54 @@ export default function App() {
                   />
                 </div>
               </div>
+
+              {/* Server & Voice Connection Check */}
+              <div className="space-y-3 border-t border-rattanakosin-gold/10 pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-rattanakosin-gold">Server & Voice Connection</h3>
+                    <p className="text-[11px] text-rattanakosin-100/60">Run an on-demand live probe against the cloud speech service.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleTestVoiceConnection}
+                    disabled={isTestingVoiceConnection}
+                    className="px-3.5 py-2 rounded-lg bg-[#120a02] border border-rattanakosin-gold/40 hover:border-rattanakosin-gold text-rattanakosin-gold text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isTestingVoiceConnection ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Volume2 className="w-3.5 h-3.5" />}
+                    <span>{isTestingVoiceConnection ? 'Testing Connection...' : 'Test Voice Connection'}</span>
+                  </button>
+                </div>
+
+                {voiceHealthError && (
+                  <div className="p-3 rounded-lg bg-red-950/70 border border-red-700/60 text-xs text-red-200">
+                    {voiceHealthError}
+                  </div>
+                )}
+
+                {voiceHealthResult && (
+                  <div className={`p-3 rounded-lg border text-xs space-y-1.5 ${
+                    voiceHealthResult.ttsOk
+                      ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-100'
+                      : 'bg-red-950/60 border-red-700/60 text-red-100'
+                  }`}>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]">
+                      <span>Environment: {voiceHealthResult.mode}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Server Secret: {voiceHealthResult.hasApiKey ? 'Configured' : 'Missing'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>HTTP Status: {voiceHealthResult.status ?? 'N/A'}</span>
+                    </div>
+                    <p className="leading-relaxed">{voiceHealthResult.detail}</p>
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="pt-4 border-t border-rattanakosin-gold/10 flex justify-end">
               <button 
                 onClick={() => {
-                  setStoredTextModel(textModelOverride || 'gemini-4-hydrogen');
+                  setStoredTextModel(textModelOverride || DEFAULT_TEXT_MODEL);
                   setStoredTtsModel(ttsModelOverride || 'auto');
                   setShowSettingsModal(false);
                 }}

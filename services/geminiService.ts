@@ -1,25 +1,55 @@
 
-import { ArtStyle, ScriptType, AspectRatio, getDimensions, DiagramData, Attachment, VoiceType } from '../types';
+import { ArtStyle, ScriptType, AspectRatio, getDimensions, DiagramData, Attachment, VoiceType, WritingTone } from '../types';
 import {
-  IMAGE_GENERATION_TIER,
-  TTS_AUDIO_TIER,
-  TEXT_GENERATION_TIER,
-  executeTierWithFailover
+  executeTierWithFailover,
+  fetchModelRegistry,
+  triggerModelRegistryRefresh,
+  subscribeToModelRegistry,
+  getCachedModelRegistry
 } from './modelOrchestrator';
+import { enforceSvgContainment } from './svgLayout';
+
+export {
+  fetchModelRegistry,
+  triggerModelRegistryRefresh,
+  subscribeToModelRegistry,
+  getCachedModelRegistry
+};
 
 const TTS_MODEL_STORAGE_KEY = 'gemini_tts_model_name';
-const TEXT_MODEL_STORAGE_KEY = 'gemini_text_model_name';
+const TEXT_MODEL_STORAGE_KEY = 'gemini_text_model_v5_auto';
 
-export const DEFAULT_TEXT_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_TEXT_MODEL = 'auto';
 export const DEFAULT_TTS_MODEL = 'auto';
-export const DEFAULT_IMAGE_MODEL = 'gemini-3-pro-image';
+export const DEFAULT_IMAGE_MODEL = 'auto';
 
 export const SUPPORTED_TEXT_MODELS = [
-  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (Fast & Intelligent - Recommended)' },
+  { id: 'auto', name: 'Smart Auto-Managed (Best Verified Quality + Auto-Heal)' },
+  { id: 'gemini-4-neon', name: 'Gemini 4 Neon (Flagship Pro Writer)' },
   { id: 'gemini-4-argon', name: 'Gemini 4 Argon (Complex Reasoning & Multi-Step Tasks)' },
   { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon (Deep Reasoning & Architecture)' },
-  { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }
+  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (Fast & Resilient Flash)' },
+  { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite (Broad-Access Fast Fallback)' }
 ];
+
+export const WRITING_TONE_PRESETS: Record<WritingTone, { label: string; guidance: string }> = {
+  [WritingTone.DOCUMENTARY]: {
+    label: 'Scholarly Documentary',
+    guidance: 'Write with documentary rigor and historical precision. Anchor claims in named texts, periods, materials, and concrete practices. Keep the tone authoritative, restrained, and clear—like a museum monograph or BBC Radio 4 documentary script.'
+  },
+  [WritingTone.ESSAYIST]: {
+    label: 'Sharp Essayist',
+    guidance: 'Write like an incisive modern essayist (think London Review of Books or Aeon). Favor crisp declarative sentences, unexpected structural comparisons, dry intellectual clarity, and zero academic throat-clearing.'
+  },
+  [WritingTone.STORYTELLER]: {
+    label: 'Grounded Storyteller',
+    guidance: 'Write vivid, unsentimental narrative prose rooted in concrete physical detail—tools, architecture, weather, gestures, and turning points. Rely on active verbs and pacing rather than melodrama or abstract adjectives.'
+  },
+  [WritingTone.CONVERSATIONAL]: {
+    label: 'Spoken Narrator',
+    guidance: 'Write for the human voice and ear. Use natural spoken rhythm, clean transitions, varied short-to-medium sentences, and plain vivid words that sound effortless when narrated aloud.'
+  }
+};
 
 export const SUPPORTED_TTS_MODELS = [
   { id: 'auto', name: 'Smart Adaptive Audio (Gemini 3.8 Flash Lite TTS + Automatic Failover)' },
@@ -110,6 +140,29 @@ export const callServerGenerateContent = async (params: {
     }
   }
   return data;
+};
+
+export interface ServerHealthResult {
+  ok: boolean;
+  mode: string;
+  hasApiKey: boolean;
+  apiVersion: string;
+  ttsTier: string[];
+  textTier: string[];
+  ttsOk?: boolean;
+  modelUsed?: string;
+  status?: number;
+  detail?: string;
+}
+
+export const checkServerVoiceHealth = async (probeTts = true): Promise<ServerHealthResult> => {
+  const url = probeTts ? '/api/gemini/health?probe=tts' : '/api/gemini/health';
+  const response = await fetch(url, { method: 'GET', cache: 'no-store' });
+  if (!response.ok) {
+    const errData = await response.json().catch(() => ({}));
+    throw new Error(errData.error || `Server health check failed with status ${response.status}`);
+  }
+  return await response.json();
 };
 
 const withRetry = async <T>(fn: () => Promise<T>, retries = 5, delay = 2000): Promise<T> => {
@@ -674,6 +727,123 @@ export const generateBackgroundArt = async (prompt: string, style: ArtStyle, rat
     case ArtStyle.STEAMPUNK_VICTORIAN:
       stylePrompt = "Industrial Steampunk aesthetic. Victorian-era silhouettes combined with brass machinery, copper pipes, glowing pressure gauges, and steam-powered technology. Sepia-toned atmosphere with polished wood and leather textures.";
       break;
+    case ArtStyle.BATIK:
+      stylePrompt = "Traditional Indonesian wax-resist Batik textile art. Rich indigo, soga brown, ochre, and cream pigments on fine woven cotton, showing delicate crackled wax-resist veining (remekan) and intricate repeating cultural motifs.";
+      break;
+    case ArtStyle.CHALK_ART:
+      stylePrompt = "Vibrant pastel chalk art on dark matte slate chalkboard. Soft powdery blending, crisp hand-drawn lettering-free ornamental flourishes, tactile dust gradients, and rich opaque highlights.";
+      break;
+    case ArtStyle.CHARCOAL_SKETCH:
+      stylePrompt = "Expressive fine charcoal sketch on textured toothy cream cotton paper. Bold gestural willow charcoal strokes, velvety deep blacks, soft thumb-smudged midtones, and lifted kneaded-eraser highlights.";
+      break;
+    case ArtStyle.COLLAGE:
+      stylePrompt = "Tactile analog paper collage. Hand-torn vintage paper scraps, archival print clippings, textured linen swatches, and layered matte cutouts with natural overlapping paper edges and subtle cast shadows.";
+      break;
+    case ArtStyle.CROSS_STITCH:
+      stylePrompt = "Hand-stitched cross-stitch needlework on natural Aida woven cloth. Crisp uniform X-shaped embroidery floss stitches forming clear pixel-like folk motifs, visible thread sheen, and woven fabric grid.";
+      break;
+    case ArtStyle.CYANOTYPE:
+      stylePrompt = "19th-century Prussian blue Cyanotype sun print (blueprint photogram). Deep cyan-indigo background with luminous chalk-white silhouettes, fine botanical or architectural detail, and soft handmade watercolor paper edges.";
+      break;
+    case ArtStyle.DADAISM:
+      stylePrompt = "Early 20th-century Dadaist anti-establishment art. Absurdist satirical juxtaposition of vintage engravings, unexpected mechanical fragments, bold asymmetric composition, and subversive avant-garde collage energy.";
+      break;
+    case ArtStyle.EMBROIDERY:
+      stylePrompt = "Rich hand-embroidered textile art on raw linen fabric. Dimensional satin stitch, French knots, chain stitch, and metallic thread accents creating tactile raised botanical and symbolic imagery.";
+      break;
+    case ArtStyle.EXPRESSIONISM:
+      stylePrompt = "Bold early 20th-century Expressionist oil painting (Die Brücke / Der Blaue Reiter influence). Emotionally charged distorted forms, non-naturalistic vivid colors, thick angular brushwork, and raw psychological atmosphere.";
+      break;
+    case ArtStyle.FELT_ART:
+      stylePrompt = "Layered wool felt craft illustration. Hand-cut soft felt sheets stacked in crisp dimensional relief, blanket-stitched edges, warm matte fiber texture, and gentle studio lighting casting soft shadows.";
+      break;
+    case ArtStyle.FLAT_ILLUSTRATION:
+      stylePrompt = "Modern editorial flat illustration. Crisp solid color fills, clean geometric shapes, balanced negative space, bold color blocking, and zero muddy gradients or heavy 3D shading.";
+      break;
+    case ArtStyle.FOLK_ART:
+      stylePrompt = "Authentic handcrafted Folk Art painting. Rooted in everyday cultural traditions, flat decorative perspective, rhythmic floral and animal motifs, warm earth and mineral pigments on painted wood or linen.";
+      break;
+    case ArtStyle.GOUACHE_PAINTING:
+      stylePrompt = "Opaque matte Gouache illustration on heavy cold-press paper. Velvety rich pigment layers, crisp dry-brush edges, storybook warmth, and saturated flat color passages with visible brush texture.";
+      break;
+    case ArtStyle.GRAFFITI_MURAL:
+      stylePrompt = "Large-scale urban graffiti mural painted with aerosol spray paint on a clean brick or concrete wall. Sweeping wildstyle curves, saturated spray fades, crisp outlines, drips, and energetic street color contrasts.";
+      break;
+    case ArtStyle.ISOMETRIC:
+      stylePrompt = "Precision Isometric 3D illustration using a strict fixed 30-degree projection without perspective distortion. Architectural cutaway clarity, clean geometric forms, crisp edges, and harmonious directional lighting.";
+      break;
+    case ArtStyle.LINOCUT:
+      stylePrompt = "Hand-carved Linocut relief print on off-white printmaking paper. Bold high-contrast gouged grooves, expressive rhythmic carving marks, rich opaque block-printing ink, and crisp graphic silhouettes.";
+      break;
+    case ArtStyle.LOW_POLY:
+      stylePrompt = "Stylized Low Poly 3D geometric art. Faceted triangular mesh planes, flat-shaded polygonal surfaces, crisp angular lighting, clean modern palette, and sculptural depth.";
+      break;
+    case ArtStyle.MIDCENTURY_MODERN:
+      stylePrompt = "Midcentury Modern 1950s–1960s editorial graphic art. Atomic-era boomerang and kidney shapes, offset print texture, mustard gold, teal, burnt orange, and olive palette, clean geometric rhythm.";
+      break;
+    case ArtStyle.MOSAIC_TILE:
+      stylePrompt = "Artisanal hand-laid Mosaic Tile artwork. Hundreds of individually cut glazed ceramic, glass smalti, and natural stone tesserae set in fine grout lines, gleaming with rich Byzantine and Mediterranean color.";
+      break;
+    case ArtStyle.NEEDLE_FELTING:
+      stylePrompt = "Three-dimensional wool Needle Felting sculpture scene. Soft sculpted merino wool fibers, fuzzy organic contours, handcrafted miniature diorama warmth, and gentle macro studio lighting.";
+      break;
+    case ArtStyle.ORIGAMI:
+      stylePrompt = "Intricate Japanese Origami folded paper sculpture art. Crisp geometric creases, precision origami forms crafted from textured washi and matte colored paper, arranged with dramatic soft shadows.";
+      break;
+    case ArtStyle.PAPERCUT_LIGHTBOX:
+      stylePrompt = "Multi-layered Papercut Lightbox shadowbox art. Precision laser-cut white and warm-tinted cardstock silhouettes stacked in deep layers, backlit by warm amber and twilight LED glow creating atmospheric depth.";
+      break;
+    case ArtStyle.PASTEL_DRAWING:
+      stylePrompt = "Soft chalk Pastel drawing on warm toned sanded paper. Velvety powdery pigment strokes, luminous layered color harmony, expressive visible grain, and gentle atmospheric transitions.";
+      break;
+    case ArtStyle.PEN_AND_INK:
+      stylePrompt = "Classical Pen and Ink illustration using fine dip-pen nibs on ivory Bristol board. Intricate cross-hatching, stippling, crisp contour lines, and rich tonal depth built purely through black archival ink.";
+      break;
+    case ArtStyle.PHOTOMONTAGE:
+      stylePrompt = "Surreal editorial Photomontage. Seamless composite of archival monochrome and tinted photographic fragments, dramatic scale shifts, dreamlike conceptual juxtapositions, and fine darkroom print grain.";
+      break;
+    case ArtStyle.POINTILLISM:
+      stylePrompt = "Neo-Impressionist Pointillism oil painting (Seurat/Signac technique). Entire image constructed from thousands of tiny, distinct dots of pure unmixed color that optically blend into luminous light and form.";
+      break;
+    case ArtStyle.POP_ART:
+      stylePrompt = "Bold 1960s Pop Art print style. Vivid primary cyan, magenta, yellow, and crimson blocks, crisp Ben-Day halftone dots, heavy black graphic outlines, and high-impact commercial screenprint punch.";
+      break;
+    case ArtStyle.QUILLING:
+      stylePrompt = "Intricate Paper Quilling (paper filigree) artwork. Tightly rolled, pinched, and curled narrow strips of vibrant colored cardstock arranged on edge to form ornate swirling dimensional motifs with delicate shadows.";
+      break;
+    case ArtStyle.RESIN_ART:
+      stylePrompt = "Glossy poured Epoxy Resin fluid art. Translucent jewel-toned swirls, metallic gold-leaf veins, organic cellular lacing, glass-like liquid depth, and luminous specular reflections.";
+      break;
+    case ArtStyle.RISOGRAPH_PRINT:
+      stylePrompt = "Authentic Risograph stencil print on cream uncoated paper. Fluorescent pink, teal, sunflower yellow, and soy-ink black overprinting, subtle registration offset, fine grainy halftone textures.";
+      break;
+    case ArtStyle.SCREEN_PRINTING:
+      stylePrompt = "Artisanal silk Screen Printing (serigraph) poster art. Limited 4-color spot ink palette, flat velvety ink layers, crisp hand-pulled registration edges, and bold graphic visual impact.";
+      break;
+    case ArtStyle.SHADOW_PUPPETRY:
+      stylePrompt = "Traditional Shadow Puppetry (Wayang Kulit / Nang Talung) theater aesthetic. Intricately perforated dark silhouette figures backlit against a glowing warm parchment screen with dramatic amber rim lighting.";
+      break;
+    case ArtStyle.STENCIL_ART:
+      stylePrompt = "High-contrast urban Stencil Art. Crisp multi-layer cut-out stencil edges, subtle aerosol overspray halos, bold monochrome silhouettes punctuated by a single vivid accent color on clean textured plaster.";
+      break;
+    case ArtStyle.STREET_ART:
+      stylePrompt = "Contemporary urban Street Art mural. Dynamic mix of spray paint, layered wheatpaste textures, bold graphic stencils, vibrant expressive color splashes, and monumental city-wall composition.";
+      break;
+    case ArtStyle.SUMI_E_INK_WASH:
+      stylePrompt = "Traditional East Asian Sumi-e monochrome ink wash painting on textured handmade rice paper (xuan paper). Expressive bamboo-brush calligraphy strokes, wet-on-wet atmospheric ink gradations, and deliberate empty space (ma).";
+      break;
+    case ArtStyle.TAPESTRY:
+      stylePrompt = "Woven medieval and artisanal wall Tapestry art. Rich dyed wool and silk warp-and-weft texture, deep botanical greens, madder reds, and ochre golds, intricate woven storytelling detail.";
+      break;
+    case ArtStyle.TERRAZZO:
+      stylePrompt = "Architectural Italian Terrazzo surface art. Polished matte mineral matrix inlaid with angular speckled chips of marble, quartz, granite, and brass in a refined geometric decorative composition.";
+      break;
+    case ArtStyle.VOXEL_ART:
+      stylePrompt = "Crisp 3D Voxel Art isometric diorama built from uniform cubic blocks. Clean global illumination, vibrant cohesive color palette, playful architectural precision, and sharp shadow detail.";
+      break;
+    case ArtStyle.WOODCUT:
+      stylePrompt = "Traditional carved Woodcut printmaking illustration. Bold black relief lines, visible woodgrain texture, dramatic cross-hatched shading, and crisp hand-pressed ink on warm archival paper.";
+      break;
     default:
       stylePrompt = `High-quality visual art background. 
           Aesthetics: Calm, aesthetic tones, subtle visual motifs (lotus, dharma wheel, subtle mandala gradients).
@@ -685,7 +855,7 @@ export const generateBackgroundArt = async (prompt: string, style: ArtStyle, rat
   CRITICAL ART REQUIREMENTS:
   1. CONDITION: Pristine, flawless condition. Smooth, intact surface. Vibrant colors.
   2. FORBIDDEN: NO weathered, NO cracked, NO pitted, NO erosion, NO fissures, NO peeling paint, NO damage, NO ruined effects.
-  3. FRAMING: The artwork MUST include a beautiful, ornate decorative frame or border around the edges in the respective cultural/national style.
+  3. FRAMING: Frame the composition cleanly with balanced margins or a medium-appropriate decorative border suited to the selected art style.
   4. CONTENT: ABSOLUTELY NO TEXT, NO MODERN ALPHABET, NO OVERLAYS.
   5. UNICODE SUPPORT: If the prompt contains specific script characters (Tibetan, Devanagari, Khmer, etc.), ensure the visual elements reflect the aesthetic of those cultures accurately.
   `;
@@ -697,7 +867,7 @@ export const generateBackgroundArt = async (prompt: string, style: ArtStyle, rat
   try {
     const { result } = await executeTierWithFailover(
       'Image Generation',
-      IMAGE_GENERATION_TIER,
+      'image',
       async (trialModel: string) => {
         const response: GenerateContentResponse = await withRetry(() => callServerGenerateContent({
           model: trialModel,
@@ -1206,7 +1376,7 @@ export const generateSpeech = async (
 
   const { result: mergedBytes } = await executeTierWithFailover(
     'Audio TTS',
-    TTS_AUDIO_TIER,
+    'tts',
     async (modelToUse: string) => {
       const chunkAudioBuffers: Uint8Array[] = [];
 
@@ -1291,79 +1461,72 @@ export const generateSvgContent = async (
   script: ScriptType,
   ratio: AspectRatio,
   attachment?: Attachment,
-  slideContext?: SlideContext
+  slideContext?: SlideContext,
+  writingTone: WritingTone = WritingTone.DOCUMENTARY
 ): Promise<DiagramData> => {
   const modelName = getStoredTextModel();
-  let targetFont = 'Inter';
-  if (script === ScriptType.THAI || script === ScriptType.PALI_THAI) targetFont = 'Sarabun';
-  else if (script === ScriptType.SANSKRIT) targetFont = 'Noto Sans Devanagari, sans-serif';
-  else if (script === ScriptType.TIBETAN) targetFont = 'Noto Sans Tibetan, sans-serif';
-  else if (script === ScriptType.CHINESE_SIMPLIFIED || script === ScriptType.CHINESE_TRADITIONAL) targetFont = 'Noto Sans SC, sans-serif';
-  else if (script === ScriptType.JAPANESE) targetFont = 'Noto Sans JP, sans-serif';
-  else if (script === ScriptType.KOREAN) targetFont = 'Noto Sans KR, sans-serif';
-  else if (script === ScriptType.ARABIC || script === ScriptType.PERSIAN || script === ScriptType.URDU) targetFont = 'Noto Sans Arabic, sans-serif';
-  else if (script === ScriptType.HINDI) targetFont = 'Noto Sans Devanagari, sans-serif';
-  else if (script === ScriptType.BENGALI) targetFont = 'Noto Sans Bengali, sans-serif';
+  const toneConfig = WRITING_TONE_PRESETS[writingTone] || WRITING_TONE_PRESETS[WritingTone.DOCUMENTARY];
+  let targetFont = "'Cinzel', 'Inter', sans-serif";
+  if (script === ScriptType.THAI || script === ScriptType.PALI_THAI) targetFont = "'Sarabun', 'Noto Sans Thai', sans-serif";
+  else if (script === ScriptType.SANSKRIT) targetFont = "'Noto Sans Devanagari', sans-serif";
+  else if (script === ScriptType.TIBETAN) targetFont = "'Noto Sans Tibetan', sans-serif";
+  else if (script === ScriptType.CHINESE_SIMPLIFIED || script === ScriptType.CHINESE_TRADITIONAL) targetFont = "'Noto Sans SC', sans-serif";
+  else if (script === ScriptType.JAPANESE) targetFont = "'Noto Sans JP', sans-serif";
+  else if (script === ScriptType.KOREAN) targetFont = "'Noto Sans KR', sans-serif";
+  else if (script === ScriptType.ARABIC || script === ScriptType.PERSIAN || script === ScriptType.URDU) targetFont = "'Noto Sans Arabic', sans-serif";
+  else if (script === ScriptType.HINDI) targetFont = "'Noto Sans Devanagari', sans-serif";
+  else if (script === ScriptType.BENGALI) targetFont = "'Noto Sans Bengali', sans-serif";
   const scriptInstruction = getScriptInstructions(script);
   const { width, height } = getDimensions(ratio);
   const systemInstruction = `
     ROLE AND OBJECTIVE
-    Act as the Universal Antiquarian & Storyweaver Engine. The objective is to evaluate user prompts, conduct rigorous historical/theological research, and generate high-quality, literary, and humanized content based on that research.
+    Act as a senior editorial author, historian, and information designer. Evaluate the user's topic or source document, verify domain accuracy, and compose sharp, human-grade prose paired with a clean, legible infographic SVG.
+
+    WRITING VOICE & EDITORIAL CRAFT (${toneConfig.label.toUpperCase()})
+    ${toneConfig.guidance}
+
+    STRICT ANTI-CLICHE & MODERN SYNTAX MANDATE (ZERO TOLERANCE):
+    - NEVER use stale AI stock phrases or purple prose filler:
+      BANNED: "it is a testament to", "stands as a testament", "in the tapestry of", "rich tapestry", "woven into the fabric", "delve into", "a beacon of", "in the realm of", "echoes through time", "symphony of", "stands as a reminder", "serves as a", "underscores the importance", "not merely X, but Y", "at its core", "unlock the secrets", "embark on a journey", "intricate dance", "timeless wisdom", "profound impact", "bridge between worlds", "captivating", "transcends".
+    - Start directly inside the subject—no throat-clearing opening sentences ("Throughout history...", "In today's world...", "From ancient times to modern day...").
+    - Prefer concrete nouns, active verbs, named places, dates, techniques, and primary-source facts over vague praise or abstract adjectives.
+    - Vary sentence length deliberately: mix short 6–10 word declarative sentences with tighter analytical paragraphs.
+    - End cleanly on a sharp factual, structural, or historical point—never a generic inspirational summary.
 
     DOMAIN EXPERTISE PROFILES
-    When analyzing the input, adopt the methodologies of the relevant domains:
-
-    [THEOLOGY & HISTORY]
-    - PALI/BUDDHIST: Cross-reference Tipitaka, Agamas.
-    - AL QURAN: Cross-reference Quranic text, Tafsir, Sahih Hadith.
-    - SUFI: Analyze via Islamic mysticism, Masnavi, esoteric allegory.
-    - VEDIC: Consult Shruti and Smriti, distinguishing history from cosmic myth.
-    - VIKING/NORSE: Consult Eddas, runic inscriptions, archaeology.
-    - CELTIC: Review mythological cycles, Ogham, Romano-British accounts.
-    - MEDIEVAL: Decipher chronicles, feudal records.
-    - BIBLICAL: Analyze Dead Sea Scrolls, Septuagint, Koine Greek.
-    - HEBRAIC: Consult Tanakh, Talmud, Midrash (Halakha vs. Aggadah).
-    - MESOAMERICAN: Decipher Nahuatl codices, Olmec glyphs.
-    - ANDEAN (INCA): Analyze archaeology, Spanish chronicles, Quipu oral history.
-
-    PIPELINE EXECUTION INSTRUCTIONS
-    1. IDENTIFY: Determine the requested domains (e.g., Viking History + Fantasy Writing).
-    2. RESEARCH & DRAFT: Establish the factual baseline, then draft the narrative ensuring literary prowess and evocative language.
-    3. REFINE: Ensure the final story text flows naturally, maintains strict topic focus, and exhibits high-quality prose.
+    When relevant to the subject, apply rigorous primary-source scholarship:
+    - PALI/BUDDHIST: Tipitaka, Nikayas, Agamas, Abhidhamma.
+    - ISLAMIC & SUFI: Quranic text, Tafsir, Hadith, classical Persian/Arabic poetry.
+    - VEDIC & INDIC: Shruti, Smriti, Upanishads, concrete philology.
+    - NORSE / CELTIC / MEDIEVAL / CLASSICAL: Eddas, runic archaeology, chronicles, Greek/Latin/Hebrew primary sources.
+    - HERMETIC / ESOTERIC: Corpus Hermeticum, Renaissance treatises, specific historical lineages without New Age vagueness.
+    - SCIENCE / ART / CULTURE: Specific mechanisms, materials, movements, and chronology.
 
     CANVAS DIMENSIONS: ${width}x${height}
     ASPECT RATIO: ${ratio}
     
     1. AESTHETICS (FOR SVG CONTAINERS):
-       - You MUST adapt the container colors to be visually appealing and readable.
-       - Use earthy, neutral, or dark semi-transparent colors (like charcoal, deep brown, or navy) that provide high contrast for the text.
+       - Adapt container fills for strong readability over artwork (earthy dark charcoal, deep espresso, or midnight slate at ~0.55–0.65 opacity).
 
     2. TRANSLATION MANDATE (ABSOLUTE):
        - TARGET LANGUAGE: ${scriptInstruction}.
-       - YOUR TASK: You MUST translate ALL output into ${scriptInstruction}.
-       - SVG CONTENT: Every single word inside the SVG MUST be ONLY in ${scriptInstruction}.
-       - JSON FIELDS: All text fields in the JSON response MUST be fully translated into ${scriptInstruction}.
+       - Translate ALL output (SVG text AND all JSON fields) strictly into ${scriptInstruction}.
 
-    3. AESTHETIC LAWS (VISUAL ILLUSTRATION):
-       - The SVG MUST start with <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">.
-       - The SVG MUST ONLY CONTAIN <g>, <rect>, <text>, and <tspan> tags.
-       - DO NOT DRAW ANY ART, ICONS, BORDERS, OR DECORATIVE FLOURISHES. The background image will provide all the visual iconography and art.
-       - Your ONLY job is to layout the story_text beautifully over the background image.
-       - COMPOSITION RULE: Info-Graphics should be short and simple and not over-cram the canvas.
-       - TEXT CONTAINERS: Every text block MUST be inside a semi-transparent (0.45 opacity) rectangle with rx="25" and ry="25".
-       - FULL WIDTH MANDATE: All text containers MUST be full width (spanning approximately 90-95% of the canvas width, centered) with consistent padding (top, bottom, left, right).
-       - TEXT WRAPPING: Text MUST wrap within its container-background and fill the container width appropriately. Use multiple <tspan> lines to ensure text stays within the rectangle borders.
-       - CRITICAL: DO NOT include a full-screen background rectangle. The SVG background MUST be transparent.
-       - FONT SIZE: Use LARGE font sizes for readability. Titles should be at least 48px, subheaders 36px, and body text 24px.
-       - SPACING: Distribute text containers vertically with enough breathing room. Do not cluster text.
+    3. TITLE LENGTH & CONTAINMENT MANDATE (ABSOLUTE):
+       - The "title" field MUST be concise and punchy: **2 to 6 words maximum (under 40 characters)**.
+       - NEVER include a colon followed by a long subtitle (BAD: "Historical & Esoteric Context: From Hellenistic Alexandria to Modern Mental Alchemy"; GOOD: "Alexandrian Mental Alchemy").
+       - Inside the SVG, the title MUST fit comfortably inside its centered top container on **1 line (or at most 2 short lines)** with generous left/right padding and NEVER touch or cross the container or canvas edges.
 
-    4. COMPOSITION MASTER:
-       - CANVAS SIZE: Use the provided dimensions (${width}x${height}) for your layout.
-       - VIEWBOX: Ensure the SVG viewBox is "0 0 ${width} ${height}".
-       - TITLE: The main title MUST be centered at the top and very prominent, also within a full-width container.
-       - NO OVERLAP: Text containers MUST NOT overlap each other.
-       - PADDING: Ensure at least 40px of padding between the text and the edges of the container rectangles.
-       - ADAPTABILITY: Distribute text sections across the available canvas space (${width}x${height}) to create a balanced, high-impact infographic composition.
+    4. AESTHETIC LAWS (INFOGRAPHIC SVG):
+       - Start with <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">.
+       - ONLY use <g>, <rect>, <text>, and <tspan> tags. DO NOT draw icons, art, lines, circles, paths, or decorative borders—the generated background art provides all illustration.
+       - SIMPLICITY: Keep infographic text short, scannable, and crisp. Do NOT cram the full essay into the SVG; put concise key points on the canvas and put the rich full prose in "story_text".
+       - TEXT CONTAINERS: Every text block MUST sit inside a semi-transparent rectangle with rx="24" and ry="24".
+       - FULL WIDTH MANDATE: Text containers MUST span ~88-92% of canvas width, centered (x ≈ ${Math.round(width * 0.05)}, width ≈ ${Math.round(width * 0.9)}), with at least 48px padding on top, bottom, left, and right.
+       - TEXT WRAPPING: Break every text line cleanly with multiple <tspan x="..." dy="..."> tags so NO line ever approaches the container border.
+       - CRITICAL: Do NOT include a full-screen background rectangle. The SVG background MUST be transparent.
+       - FONT SIZES: Title 44–56px (scaled so it stays on 1–2 short lines within the container), section subheaders 32–36px, body text 24–26px.
+       - NO OVERLAP: Distribute 3 to 4 clean containers vertically across ${height}px with generous gaps so containers never overlap.
 
     ${slideContext ? `
     5. MULTI-SLIDE NARRATIVE CONTINUITY & ANTI-REPETITION MANDATE (ABSOLUTE):
@@ -1371,27 +1534,22 @@ export const generateSvgContent = async (
        - PREVIOUS SLIDES ALREADY COVERED:
          ${slideContext.previousSummaries && slideContext.previousSummaries.length > 0
            ? slideContext.previousSummaries.map((s, idx) => `[Slide ${idx + 1}]: ${s}`).join('\n         ')
-           : 'This is the opening slide (Act 1). Establish the premise and world-building.'}
+           : 'This is the opening slide (Act 1). Establish the premise and setting cleanly.'}
        - CRITICAL NON-DUPLICATION RULE:
-         You are STRICTLY FORBIDDEN from repeating the exposition, opening lines, introductions, or concepts already covered in previous slides.
-         DO NOT restart the story from the beginning of the attached document.
-         This slide MUST advance the story chronologically forward from where the previous slide left off.
+         NEVER repeat exposition, opening lines, or points already covered in earlier slides. Advance chronologically from where the previous slide ended.
        ${slideContext.isFinalSlide ? `
-       - CRITICAL FINAL RESOLUTION MANDATE (CLOSURE & EPILOGUE):
-         This is the FINAL SLIDE (${slideContext.slideIndex + 1} of ${slideContext.totalSlides}) - The Climax, Epilogue, and Resolution.
-         You MUST deliver the culmination, emotional peak, and definitive closure of the story.
-         If the source document lacks an ending, or if the earlier slides consumed all available text: BE BOLD, INVENTIVE, AND CREATIVE. Extrapolate the consequences, resolve the central moral dilemma, and craft a profound, moving philosophical ending. DO NOT repeat the beginning of the story under any circumstances!
+       - FINAL SLIDE RESOLUTION:
+         Deliver the definitive outcome, aftermath, and concrete closing point of the piece. If the source material stops short, extrapolate a sharp, grounded resolution rather than repeating Slide 1.
        ` : ''}
     ` : ''}
 
     OUTPUT FORMAT:
-    Respond ONLY in valid JSON format. Omit fields that are not relevant to the specific user request.
-    The JSON MUST include:
-    - title: The main title of the presentation.
-    - contextTitle: A translated header for the context section.
-    - svg: The high-fidelity SVG code containing the story_text.
-    - story_text: The final polished story, narrative, or explanation. This is the ACTUAL CONTENT. Use rich Markdown formatting (headers, bold, italics, bullet points) to make it beautiful and easy to read.
-    - description: A short summary of the narrative.
+    Respond ONLY in valid JSON format with these fields:
+    - title: Concise headline (2–6 words, max 40 characters, no long colon subtitles).
+    - contextTitle: Short translated section header (2–4 words).
+    - svg: Clean, well-padded SVG infographic with concise wrapped <tspan> lines.
+    - story_text: The full polished editorial prose in Markdown (crisp headers, bold key terms, zero AI clichés).
+    - description: A tight 1–2 sentence factual summary.
   `;
 
   let promptText = prompt;
@@ -1426,7 +1584,7 @@ export const generateSvgContent = async (
 
   const { result: response } = await executeTierWithFailover(
     'Text Generation',
-    TEXT_GENERATION_TIER,
+    'text',
     async (trialModel: string) => {
       return await withRetry(() => callServerGenerateContent({
         model: trialModel,
@@ -1487,6 +1645,9 @@ export const generateSvgContent = async (
           if (!svgElement.hasAttribute('xmlns')) {
             svgElement.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
           }
+
+          // Enforce strict mathematical containment of title and body text inside canvas/rect bounds
+          enforceSvgContainment(svgElement, width, height, targetFont);
           
           // Serialize back to clean XML
           sanitized = new XMLSerializer().serializeToString(svgElement);
@@ -1524,9 +1685,10 @@ export const generateDiagram = async (
   style: ArtStyle,
   script: ScriptType,
   ratio: AspectRatio,
-  attachment?: Attachment
+  attachment?: Attachment,
+  writingTone: WritingTone = WritingTone.DOCUMENTARY
 ): Promise<DiagramData> => {
-  const svgData = await generateSvgContent(prompt, style, script, ratio, attachment);
+  const svgData = await generateSvgContent(prompt, style, script, ratio, attachment, undefined, writingTone);
   const backgroundUrl = await generateBackgroundArt(prompt, style, ratio);
   
   // Small delay to prevent hitting rate limits between sequential calls
@@ -1540,37 +1702,34 @@ export const generateSlideDeck = async (
   style: ArtStyle,
   script: ScriptType,
   ratio: AspectRatio,
-  attachment?: Attachment
+  attachment?: Attachment,
+  writingTone: WritingTone = WritingTone.DOCUMENTARY
 ): Promise<DiagramData[]> => {
+  const toneConfig = WRITING_TONE_PRESETS[writingTone] || WRITING_TONE_PRESETS[WritingTone.DOCUMENTARY];
   const planningSystemInstruction = `
-    You are the Kathika (Narrative Architect & Master Storyteller).
-    TASK: Break down the user's topic or attached document into a sequence of 4 distinct "scenes" or "acts" for a sequential audio-book visual narrative.
+    You are a senior narrative architect and documentary editor.
+    TASK: Break down the user's topic or attached document into 4 distinct chronological acts for a visual slide deck.
+    WRITING VOICE: ${toneConfig.label} — ${toneConfig.guidance}
     
-    CRITICAL 4-ACT NARRATIVE STRUCTURE:
-    - Act 1: Exposition & The World. Introduce the core premise, geometry, oracle, protagonist, or setting.
-    - Act 2: Rising Tension & Moral Stakes. Deepen the conflict, introduce systemic constraints, dilemmas, or escalating developments.
-    - Act 3: Crisis & Turning Point. The maximum confrontation, revelation, realization, or critical choice.
-    - Act 4: Climax, Epilogue & Closure. The definitive resolution, emotional aftermath, and final philosophical insight.
+    4-ACT STRUCTURE:
+    - Act 1: Origin & Premise. Establish concrete context, setting, or foundational claim.
+    - Act 2: Mechanism & Tension. Unpack how it works, conflicts, or historical turning points.
+    - Act 3: Crisis & Inflection. The decisive confrontation, transformation, or revelation.
+    - Act 4: Outcome & Aftermath. Concrete consequences, legacy, and sharp conclusion.
     
-    STRICT ANTI-REPETITION & SOURCE MATERIAL ALLOCATION MANDATE:
-    - You MUST partition the story progression chronologically across all 4 scenes.
-    - UNDER NO CIRCUMSTANCES should Scene 4 loop back, rephrase, or repeat the opening premise of Scene 1.
-    - If the user provides an attached text or document:
-      - Scene 1 covers the beginning exposition.
-      - Scene 2 covers the rising tension and development.
-      - Scene 3 covers the climax and turning point.
-      - Scene 4 covers the conclusion and resolution.
-    - If the source document ends early or does NOT contain a conclusion:
-      YOU AND THE SCENE SCRIBE ARE EXPLICITLY MANDATED TO BE INVENTIVE AND CREATIVE.
-      Synthesize and craft an evocative, profound, and definitive ending for Scene 4. NEVER repeat earlier text because of missing data!
+    STRICT EDITORIAL RULES:
+    - Partition chronologically across all 4 scenes; NEVER loop back or restate Scene 1 in Scene 4.
+    - Avoid all AI clichés ("testament to", "tapestry of", "beacon of", "delve into", "profound", "timeless", "echoes through time").
+    - Every sceneTitle MUST be short and punchy: **2 to 5 words maximum (under 36 characters)**, NO colons with subtitles, and NO "Scene 1" / "Slide 1" prefixes.
+    - If source text ends early, craft a sharp, grounded conclusion in Act 4 instead of repeating earlier material.
     
     JSON OUTPUT REQUIREMENTS:
     - Output a JSON array of 4 scene definitions.
-    - sceneTitle: Concise, evocative title (CRITICAL: DO NOT include "Scene 1", "Slide 1", or any numerical prefixes).
-    - act: Label of the narrative phase (e.g., "Act 1: Exposition", "Act 2: Rising Tension", "Act 3: The Crisis", "Act 4: Climax & Resolution").
-    - narrativeFocus: Specific storyline developments for this scene (must not overlap with other scenes).
-    - visualPrompt: Detailed prompt for traditional/metaphorical visual background art (no modern laptops/phones).
-    - contentPrompt: Comprehensive prompt for the narrative writer, explicitly directing them to continue the plot from the prior scene and advance toward the act's objective without repeating earlier material.
+    - sceneTitle: Short, concrete title (2–5 words, under 36 characters, no colons or numbers).
+    - act: Phase label (e.g., "Act 1: Origin", "Act 2: Turning Point", "Act 3: Crisis", "Act 4: Aftermath").
+    - narrativeFocus: Specific non-overlapping developments for this slide.
+    - visualPrompt: Concrete visual scene description matching the requested art medium (no text overlays).
+    - contentPrompt: Clear editorial brief for the writer advancing strictly from the prior slide without cliché filler.
   `;
 
   const contents: any[] = [{ role: 'user', parts: [{ text: `Topic: ${prompt}` }] }];
@@ -1589,7 +1748,7 @@ export const generateSlideDeck = async (
 
   const { result: planningResponse } = await executeTierWithFailover(
     'Narrative Planning',
-    TEXT_GENERATION_TIER,
+    'text',
     async (trialModel: string) => {
       return await withRetry(() => callServerGenerateContent({
         model: trialModel,
@@ -1645,7 +1804,8 @@ export const generateSlideDeck = async (
         script, 
         ratio, 
         attachment,
-        slideContext
+        slideContext,
+        writingTone
       ), 2);
       
       const backgroundUrl = await generateBackgroundArt(scene.visualPrompt, style, ratio);
