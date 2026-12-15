@@ -12,6 +12,7 @@ import {
   ScriptType,
   AspectRatio,
   Attachment,
+  SourceFormat,
   WritingTone,
   RegistrySnapshot,
   ModelEntry,
@@ -31,6 +32,8 @@ import {
   getStoredTtsModel, 
   setStoredTextModel, 
   setStoredTtsModel,
+  getStoredUseAiBackgroundArt,
+  setStoredUseAiBackgroundArt,
   speakTextAloud,
   stopSpeechAloud,
   SUPPORTED_TEXT_MODELS,
@@ -41,6 +44,11 @@ import {
   triggerModelRegistryRefresh,
   subscribeToModelRegistry
 } from './services/geminiService';
+import {
+  ACCEPTED_UPLOAD_EXTENSIONS,
+  parseUploadedFile,
+  importGoogleDocFromUrl
+} from './services/documentParser';
 import { createVideoFromImagesAndAudio } from './services/videoService';
 import { AgentBadge } from './components/AgentBadge';
 import { DiagramCanvas } from './components/DiagramCanvas';
@@ -70,7 +78,8 @@ import {
   RotateCcw,
   FileImage,
   Loader2,
-  Palette,
+  Link2,
+  Presentation,
   Users,
   Info,
   Feather,
@@ -121,15 +130,27 @@ const formatSyncTimestamp = (iso: string | null | undefined): string => {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 };
 
-const formatNextRunLabel = (iso: string | null | undefined): string => {
-  if (!iso) return 'Every 6h';
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return 'Every 6h';
-  const diffMin = Math.max(1, Math.round((ts - Date.now()) / 60000));
-  if (diffMin < 60) return `in ${diffMin}m`;
-  const hrs = Math.floor(diffMin / 60);
-  const mins = diffMin % 60;
-  return mins > 0 ? `in ${hrs}h ${mins}m` : `in ${hrs}h`;
+const getSourceFormatBadge = (format?: SourceFormat): { label: string; cls: string } => {
+  switch (format) {
+    case 'pdf':
+      return { label: 'PDF', cls: 'bg-red-500/20 text-red-300 border-red-500/30' };
+    case 'docx':
+      return { label: 'DOCX', cls: 'bg-sky-500/20 text-sky-300 border-sky-500/30' };
+    case 'odt':
+      return { label: 'ODT', cls: 'bg-teal-500/20 text-teal-300 border-teal-500/30' };
+    case 'pptx':
+      return { label: 'PPTX', cls: 'bg-orange-500/20 text-orange-300 border-orange-500/30' };
+    case 'md':
+      return { label: 'MD', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/30' };
+    case 'txt':
+      return { label: 'TXT', cls: 'bg-yellow-500/20 text-yellow-200 border-yellow-500/30' };
+    case 'gdoc':
+      return { label: 'GOOGLE DOC', cls: 'bg-blue-500/20 text-blue-300 border-blue-500/30' };
+    case 'image':
+      return { label: 'IMAGE', cls: 'bg-purple-500/20 text-purple-300 border-purple-500/30' };
+    default:
+      return { label: 'FILE', cls: 'bg-rattanakosin-gold/15 text-rattanakosin-gold border-rattanakosin-gold/30' };
+  }
 };
 
 const getLoreDomain = (artStyle: ArtStyle) => {
@@ -376,10 +397,16 @@ export default function App() {
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
   const [textModelOverride, setTextModelOverride] = useState<string>('');
   const [ttsModelOverride, setTtsModelOverride] = useState<string>('');
+  const [useAiBackgroundArt, setUseAiBackgroundArt] = useState<boolean>(false);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>(AspectRatio.PORTRAIT_3_4);
   const [writingTone, setWritingTone] = useState<WritingTone>(WritingTone.DOCUMENTARY);
   const [input, setInput] = useState('');
-  const [attachment, setAttachment] = useState<Attachment & { name: string } | null>(null);
+  const [attachment, setAttachment] = useState<(Attachment & { name: string }) | null>(null);
+  const [isParsingSource, setIsParsingSource] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [googleDocUrlInput, setGoogleDocUrlInput] = useState('');
+  const [isImportingGoogleDoc, setIsImportingGoogleDoc] = useState(false);
+  const [sourceImportError, setSourceImportError] = useState<string | null>(null);
   
   const [agents, setAgents] = useState<AgentStatus[]>(getInitialAgents(ArtStyle.RATTANAKOSIN));
   const [isLoading, setIsLoading] = useState(false);
@@ -529,11 +556,19 @@ export default function App() {
     
     try {
       if (isNarrative && targetMode === 'all') {
-        // Generate audio for all slides with progressive real-time save
         const total = currentDiagrams.length;
-        let successCount = 0;
-        
-        for (let i = 0; i < total; i++) {
+        const missingIndices = currentDiagrams
+          .map((d, idx) => (d.audioUrl || d.audioBlob ? -1 : idx))
+          .filter((idx) => idx !== -1);
+
+        // If every slide already has audio, allow full re-generation; otherwise resume missing slides only
+        const targetIndices = missingIndices.length > 0 ? missingIndices : currentDiagrams.map((_, idx) => idx);
+        const savedSlideNumbers = currentDiagrams
+          .map((d, idx) => (d.audioUrl || d.audioBlob ? idx + 1 : -1))
+          .filter((n) => n !== -1);
+
+        for (let step = 0; step < targetIndices.length; step++) {
+          const i = targetIndices[step];
           const d = currentDiagrams[i];
           const cleanTitle = cleanTextForSpeech(d.title);
           const cleanStory = cleanTextForSpeech(d.story_text || d.final_humanized_output || d.description);
@@ -552,7 +587,6 @@ export default function App() {
               }
             );
             
-            // Immediately save each slide's audio into state as it finishes!
             setCurrentDiagrams(prev => {
               const next = [...prev];
               if (next[i]) {
@@ -566,14 +600,21 @@ export default function App() {
               }
               return next;
             });
-            successCount++;
+            if (!savedSlideNumbers.includes(i + 1)) {
+              savedSlideNumbers.push(i + 1);
+            }
           } catch (slideErr: any) {
             console.error(`[Audio] Failed on slide ${i + 1}:`, slideErr);
-            throw new Error(`Slide ${i + 1} failed: ${slideErr.message || 'Error generating speech segment'}. (Slides 1-${successCount} were saved).`);
+            const savedInfo = savedSlideNumbers.length > 0
+              ? `Slides ${savedSlideNumbers.sort((a, b) => a - b).join(', ')} remain saved.`
+              : 'No slides completed yet.';
+            const wrappedErr: any = new Error(`Slide ${i + 1} failed: ${slideErr.message || 'Error generating speech segment'} (${savedInfo})`);
+            wrappedErr.status = slideErr?.status;
+            wrappedErr.isDailyQuota = slideErr?.isDailyQuota;
+            throw wrappedErr;
           }
           
-          // Delay between slides to respect API pacing
-          if (i < total - 1) {
+          if (step < targetIndices.length - 1) {
             await new Promise(resolve => setTimeout(resolve, 600));
           }
         }
@@ -627,12 +668,15 @@ export default function App() {
     } catch (err: any) {
       console.error('Audio generation error:', err);
       const msg = err.message || 'Unknown audio generation error';
-      if (msg.includes('403') || msg.includes('Forbidden') || msg.includes('PERMISSION_DENIED')) {
+      const isDaily = err?.isDailyQuota || /per day|free-tier daily quota|10 requests\/day/i.test(msg);
+      if (err?.status === 403 || msg.includes('403') || msg.includes('Forbidden') || msg.includes('PERMISSION_DENIED')) {
         setAudioErrorMessage(`Access Forbidden (403): Check that the server API key in Settings > Secrets has permissions for Gemini TTS models in this region.`);
+      } else if (isDaily) {
+        setAudioErrorMessage(`Free-Tier Daily TTS Limit Reached (10 requests/day per TTS model). Any completed slides remain saved for playback & MP3 export—use "Listen Free (Browser Voice)" below to listen without API quota.`);
       } else if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        setAudioErrorMessage(`Rate limit / quota reached on Cloud API. Please wait a moment or check Settings > Secrets for a billing-enabled API key.`);
+        setAudioErrorMessage(`Rate limit reached on Cloud TTS API. Already-saved slides remain playable; wait a minute or use "Listen Free (Browser Voice)" below.`);
       } else if (msg.includes('404') || msg.includes('not found')) {
-        setAudioErrorMessage(`TTS model unavailable. Automatic tier failover was attempted—please open Model Config and reset Speech Engine to 'auto'.`);
+        setAudioErrorMessage(`TTS model unavailable. Automatic tier failover was attempted—open Model Config to switch Speech Engine.`);
       } else {
         setAudioErrorMessage(`Audio generation notice: ${msg}`);
       }
@@ -702,6 +746,24 @@ export default function App() {
 
   const [isZipping, setIsZipping] = useState(false);
 
+  const rasterizeSvgDataUrlToPng = async (svgDataUrl: string, ratio: AspectRatio): Promise<Blob | null> => {
+    const { width, height } = getDimensions(ratio);
+    const img = new Image();
+    const loaded = await new Promise<boolean>((resolve) => {
+      img.onload = () => resolve(true);
+      img.onerror = () => resolve(false);
+      img.src = svgDataUrl;
+    });
+    if (!loaded || img.naturalWidth === 0) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, width, height);
+    return await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png', 1.0));
+  };
+
   const handleDownloadAllAssets = async () => {
     if (!currentDiagrams || currentDiagrams.length === 0) return;
     setIsZipping(true);
@@ -728,7 +790,15 @@ export default function App() {
 
         // Background Image
         if (d.backgroundUrl) {
-          if (d.backgroundUrl.startsWith('data:image/')) {
+          if (d.backgroundUrl.startsWith('data:image/svg+xml')) {
+            const pngBlob = await rasterizeSvgDataUrlToPng(d.backgroundUrl, aspectRatio);
+            if (pngBlob) {
+              folder.file("background.png", pngBlob);
+            } else {
+              const rawSvg = decodeURIComponent(d.backgroundUrl.split(',')[1] || '');
+              folder.file("background.svg", rawSvg);
+            }
+          } else if (d.backgroundUrl.startsWith('data:image/')) {
             const base64Data = d.backgroundUrl.split(',')[1];
             folder.file("background.png", base64Data, { base64: true });
           } else {
@@ -834,7 +904,7 @@ export default function App() {
       ctx.drawImage(bgImg, 0, 0, width, height);
     }
 
-    ctx.fillStyle = 'rgba(42, 10, 10, 0.35)';
+    ctx.fillStyle = 'rgba(26, 10, 7, 0.15)';
     ctx.fillRect(0, 0, width, height);
 
     if (diagram.svg) {
@@ -900,7 +970,21 @@ export default function App() {
     if (!currentDiagram?.backgroundUrl) return;
     
     try {
-      // If it's already a data URL, we can just download it
+      if (currentDiagram.backgroundUrl.startsWith('data:image/svg+xml')) {
+        const pngBlob = await rasterizeSvgDataUrlToPng(currentDiagram.backgroundUrl, aspectRatio);
+        if (pngBlob) {
+          const url = URL.createObjectURL(pngBlob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = `${currentDiagram.title || 'visual-art'}-background.png`;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          URL.revokeObjectURL(url);
+          return;
+        }
+      }
+
       if (currentDiagram.backgroundUrl.startsWith('data:')) {
         const link = document.createElement('a');
         link.href = currentDiagram.backgroundUrl;
@@ -968,9 +1052,16 @@ export default function App() {
         // 3. Background Art
         if (diagram.backgroundUrl) {
           try {
-            const bgResponse = await fetch(diagram.backgroundUrl);
-            const bgBlob = await bgResponse.blob();
-            folder.file(`${diagram.title || 'background'}.png`, bgBlob);
+            if (diagram.backgroundUrl.startsWith('data:image/svg+xml')) {
+              const pngBlob = await rasterizeSvgDataUrlToPng(diagram.backgroundUrl, aspectRatio);
+              if (pngBlob) {
+                folder.file(`${diagram.title || 'background'}.png`, pngBlob);
+              }
+            } else {
+              const bgResponse = await fetch(diagram.backgroundUrl);
+              const bgBlob = await bgResponse.blob();
+              folder.file(`${diagram.title || 'background'}.png`, bgBlob);
+            }
           } catch (e) {
             console.warn(`Could not fetch background for slide ${i + 1}`, e);
           }
@@ -1179,6 +1270,7 @@ export default function App() {
     }
     setTextModelOverride(getStoredTextModel());
     setTtsModelOverride(getStoredTtsModel());
+    setUseAiBackgroundArt(getStoredUseAiBackgroundArt());
     setIsInitializing(false);
 
     let cancelled = false;
@@ -1253,41 +1345,68 @@ export default function App() {
     setAgents(getInitialAgents(artStyle));
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-
-    if (file.type.startsWith('image/') || file.type === 'application/pdf') {
-      reader.onloadend = () => {
-        const base64String = reader.result as string;
-        const base64Data = base64String.split(',')[1];
-        setAttachment({
-          type: file.type === 'application/pdf' ? 'pdf' : 'image',
-          mimeType: file.type,
-          data: base64Data,
-          name: file.name
-        });
-      };
-      reader.readAsDataURL(file);
-    } else {
-      reader.onloadend = () => {
-        const textContent = reader.result as string;
-        setAttachment({
-          type: 'text',
-          mimeType: file.type || 'text/plain',
-          data: textContent,
-          name: file.name
-        });
-      };
-      reader.readAsText(file);
+  const processLocalFile = async (file: File) => {
+    setSourceImportError(null);
+    setIsParsingSource(true);
+    try {
+      const parsed = await parseUploadedFile(file);
+      setAttachment(parsed);
+    } catch (err: any) {
+      setSourceImportError(err?.message || 'Unable to parse the selected document.');
+    } finally {
+      setIsParsingSource(false);
     }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     e.target.value = '';
+    if (!file) return;
+    await processLocalFile(file);
+  };
+
+  const handleFileDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isDraggingFile) setIsDraggingFile(true);
+  };
+
+  const handleFileDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingFile(false);
+  };
+
+  const handleFileDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingFile(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    await processLocalFile(file);
+  };
+
+  const handleImportGoogleDocUrl = async () => {
+    if (!googleDocUrlInput.trim()) {
+      setSourceImportError('Paste a link-shared Google Docs URL (https://docs.google.com/document/d/...).');
+      return;
+    }
+    setSourceImportError(null);
+    setIsImportingGoogleDoc(true);
+    try {
+      const parsed = await importGoogleDocFromUrl(googleDocUrlInput);
+      setAttachment(parsed);
+      setGoogleDocUrlInput('');
+    } catch (err: any) {
+      setSourceImportError(err?.message || 'Unable to import Google Doc from that link.');
+    } finally {
+      setIsImportingGoogleDoc(false);
+    }
   };
 
   const clearAttachment = () => {
     setAttachment(null);
+    setSourceImportError(null);
   };
 
   const clearInput = () => {
@@ -1491,7 +1610,11 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#1a1005] flex items-center justify-center">
         <div className="flex flex-col items-center gap-4">
-          <Palette className="w-12 h-12 text-rattanakosin-gold animate-spin-slow" />
+          <img
+            src="/app-icon.webp"
+            alt="Omni-Content Creator"
+            className="w-16 h-16 rounded-2xl object-cover border-2 border-rattanakosin-gold/60 shadow-[0_0_24px_rgba(251,191,36,0.28)]"
+          />
           <p className="text-rattanakosin-gold font-mono text-sm animate-pulse">Entering the Creative Space...</p>
         </div>
       </div>
@@ -1505,8 +1628,12 @@ export default function App() {
       <nav className={`sticky top-0 w-full z-50 border-b backdrop-blur-md px-6 py-4 flex flex-col sm:flex-row justify-between items-center gap-4 transition-colors duration-500 bg-[#1a1005]/90 border-rattanakosin-800`}>
         
         <div className="flex items-center space-x-3 w-full sm:w-auto">
-          <div className={`p-2 rounded-full bg-rattanakosin-600 text-white shrink-0`}>
-             <Palette className="w-8 h-8 animate-spin-slow" />
+          <div className="rounded-xl overflow-hidden border border-rattanakosin-gold/50 bg-[#120a02] shadow-lg shrink-0 w-12 h-12">
+            <img
+              src="/app-icon.webp"
+              alt="Omni-Content Creator"
+              className="w-full h-full object-cover"
+            />
           </div>
           <div className="min-w-0">
             <h1 className={`text-2xl sm:text-3xl font-bold tracking-tight font-display text-rattanakosin-gold truncate`}>
@@ -1530,11 +1657,12 @@ export default function App() {
              </button>
              {(() => {
                const syncing = isRefreshingModels || Boolean(modelRegistry?.isRefreshing);
-               const allBlocked = Boolean(modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked));
+               const isInvalidKey = modelRegistry?.diagnosticCode === 'INVALID_API_KEY';
+               const allBlocked = Boolean(modelRegistry && (!modelRegistry.hasApiKey || isInvalidKey || modelRegistry.allTextBlocked));
                const activeTextId =
                  textModelOverride && textModelOverride !== 'auto'
                    ? textModelOverride
-                   : modelRegistry?.activeDefaults.text || 'gemini-4-neon';
+                   : modelRegistry?.activeDefaults.text || 'gemini-4-hydrogen';
                const activeEntry = modelRegistry?.tiers.text.find((m) => m.id === activeTextId);
                const isVerified = activeEntry?.status === 'verified';
                const dotColor = allBlocked
@@ -1544,7 +1672,9 @@ export default function App() {
                  : isVerified
                  ? 'bg-emerald-400'
                  : 'bg-amber-300/80';
-               const badgeText = allBlocked
+               const badgeText = isInvalidKey
+                 ? 'Invalid Key'
+                 : allBlocked
                  ? 'Key Blocked'
                  : syncing
                  ? 'Syncing...'
@@ -1860,59 +1990,151 @@ export default function App() {
               />
             </div>
 
-            {/* FILE UPLOAD */}
-            <div className="mb-6">
-              <label htmlFor="fileUpload" className={`block text-xs font-bold uppercase tracking-wider mb-2 text-rattanakosin-100/50`}>
-                Source Material
-              </label>
+            {/* SOURCE MATERIAL UPLOADER + ZERO-FIREBASE GOOGLE DOCS URL IMPORTER */}
+            <div className="mb-6 space-y-3">
+              <div className="flex items-center justify-between">
+                <label htmlFor="fileUpload" className={`block text-xs font-bold uppercase tracking-wider text-rattanakosin-100/50`}>
+                  Source Material
+                </label>
+                <span className="text-[10px] font-mono text-rattanakosin-gold/60">
+                  PDF · DOCX · ODT · PPTX · MD · TXT
+                </span>
+              </div>
               
               {!attachment ? (
-                <div 
-                  onClick={() => fileInputRef.current?.click()}
-                  className={`group cursor-pointer border-2 border-dashed rounded-xl p-4 transition-all text-center relative overflow-hidden border-rattanakosin-900 hover:border-rattanakosin-600 hover:bg-rattanakosin-900/30 bg-[#120a02]`}
-                >
-                  <input 
-                    id="fileUpload"
-                    name="fileUpload"
-                    type="file" 
-                    ref={fileInputRef} 
-                    className="hidden" 
-                    accept=".txt,.md,.json,.csv,.png,.jpg,.jpeg,.webp,.pdf"
-                    onChange={handleFileUpload}
-                  />
-                  <div className="flex flex-col items-center justify-center gap-2 py-2">
-                     <div className={`p-2 rounded-full bg-rattanakosin-900 text-rattanakosin-500 group-hover:scale-110 transition-transform`}>
-                        <Upload className="w-5 h-5" />
-                     </div>
-                     <div className="text-center">
-                       <p className={`text-sm font-semibold text-rattanakosin-100`}>
-                         Upload Sutta, PDF or Image
-                       </p>
-                     </div>
+                <>
+                  <div 
+                    onClick={() => !isParsingSource && fileInputRef.current?.click()}
+                    onDragOver={handleFileDragOver}
+                    onDragLeave={handleFileDragLeave}
+                    onDrop={handleFileDrop}
+                    className={`group cursor-pointer border-2 border-dashed rounded-xl p-4 transition-all text-center relative overflow-hidden ${
+                      isDraggingFile
+                        ? 'border-rattanakosin-gold bg-rattanakosin-gold/10'
+                        : 'border-rattanakosin-900 hover:border-rattanakosin-600 hover:bg-rattanakosin-900/30 bg-[#120a02]'
+                    }`}
+                  >
+                    <input 
+                      id="fileUpload"
+                      name="fileUpload"
+                      type="file" 
+                      ref={fileInputRef} 
+                      className="hidden" 
+                      accept={ACCEPTED_UPLOAD_EXTENSIONS}
+                      onChange={handleFileUpload}
+                    />
+                    <div className="flex flex-col items-center justify-center gap-2 py-1.5">
+                       <div className={`p-2 rounded-full bg-rattanakosin-900 text-rattanakosin-500 group-hover:scale-110 transition-transform`}>
+                          {isParsingSource ? <Loader2 className="w-5 h-5 animate-spin text-rattanakosin-gold" /> : <Upload className="w-5 h-5" />}
+                       </div>
+                       <div className="text-center space-y-0.5">
+                         <p className={`text-sm font-semibold text-rattanakosin-100`}>
+                           {isParsingSource ? 'Parsing document...' : isDraggingFile ? 'Drop file to attach' : 'Upload or Drop Document / Image'}
+                         </p>
+                         <p className="text-[10px] font-mono text-rattanakosin-100/45">
+                           Parsed locally in your browser · Supports .pdf, .docx, .odt, .pptx, .md, .txt
+                         </p>
+                       </div>
+                    </div>
                   </div>
-                </div>
+
+                  {/* Zero-Firebase Public Google Docs URL Importer */}
+                  <div className="p-3 rounded-xl bg-[#120a02] border border-rattanakosin-900/90 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="googleDocUrlInput" className="text-[10px] font-bold uppercase tracking-wider text-rattanakosin-gold/80 flex items-center gap-1.5">
+                        <Link2 className="w-3.5 h-3.5 text-blue-400" />
+                        Import from Google Docs Link
+                      </label>
+                      <span className="text-[9px] font-mono text-rattanakosin-100/40">No sign-in required</span>
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        id="googleDocUrlInput"
+                        type="url"
+                        value={googleDocUrlInput}
+                        onChange={(e) => setGoogleDocUrlInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleImportGoogleDocUrl();
+                          }
+                        }}
+                        disabled={isImportingGoogleDoc}
+                        placeholder="https://docs.google.com/document/d/..."
+                        className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#1a1005] border border-rattanakosin-900 text-xs font-mono text-rattanakosin-50 placeholder-rattanakosin-100/30 focus:outline-none focus:ring-1 focus:ring-rattanakosin-gold"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleImportGoogleDocUrl}
+                        disabled={isImportingGoogleDoc || !googleDocUrlInput.trim()}
+                        className="px-3 py-2 rounded-lg bg-rattanakosin-900 hover:bg-rattanakosin-800 border border-rattanakosin-gold/35 text-rattanakosin-gold text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5 shrink-0"
+                      >
+                        {isImportingGoogleDoc ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                        <span>{isImportingGoogleDoc ? 'Fetching' : 'Import'}</span>
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-rattanakosin-100/45 leading-snug">
+                      Works with any Google Doc set to <span className="text-rattanakosin-100/70">Anyone with the link → Viewer</span>.
+                    </p>
+                  </div>
+                </>
               ) : (
-                <div className={`flex items-center justify-between p-3 rounded-xl border bg-rattanakosin-900 border-rattanakosin-800`}>
-                  <div className="flex items-center gap-3 overflow-hidden">
-                     <div className={`p-2 rounded-lg shrink-0 bg-black`}>
-                       {attachment.type === 'image' 
-                          ? <ImageIcon className="w-5 h-5 text-purple-500" />
-                          : attachment.type === 'pdf'
-                          ? <FileText className="w-5 h-5 text-red-500" />
-                          : <ScrollText className="w-5 h-5 text-orange-600" />
+                <div className={`flex items-center justify-between gap-2 p-3 rounded-xl border bg-rattanakosin-900/90 border-rattanakosin-800`}>
+                  <div className="flex items-center gap-3 overflow-hidden min-w-0">
+                     <div className={`p-2 rounded-lg shrink-0 bg-black/70`}>
+                       {attachment.sourceFormat === 'image' || attachment.type === 'image'
+                          ? <ImageIcon className="w-5 h-5 text-purple-400" />
+                          : attachment.sourceFormat === 'pdf' || attachment.type === 'pdf'
+                          ? <FileText className="w-5 h-5 text-red-400" />
+                          : attachment.sourceFormat === 'pptx'
+                          ? <Presentation className="w-5 h-5 text-orange-400" />
+                          : attachment.sourceFormat === 'gdoc'
+                          ? <Link2 className="w-5 h-5 text-blue-400" />
+                          : <ScrollText className="w-5 h-5 text-amber-400" />
                        }
                      </div>
-                     <div className="flex flex-col min-w-0">
-                        <span className={`text-sm font-medium truncate text-rattanakosin-50`}>
-                          {attachment.name}
-                        </span>
+                     <div className="flex flex-col min-w-0 gap-0.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className={`text-sm font-medium truncate text-rattanakosin-50`} title={attachment.name}>
+                            {attachment.name}
+                          </span>
+                          {(() => {
+                            const badge = getSourceFormatBadge(attachment.sourceFormat);
+                            return (
+                              <span className={`text-[9px] px-1.5 py-0.5 rounded border font-mono uppercase shrink-0 ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                            );
+                          })()}
+                        </div>
+                        {attachment.summaryMeta && (
+                          <span className="text-[10px] font-mono text-rattanakosin-100/55 truncate">
+                            {attachment.summaryMeta}
+                          </span>
+                        )}
                      </div>
                   </div>
                   <button 
+                    type="button"
                     onClick={clearAttachment}
-                    className="p-2 hover:bg-red-500/10 hover:text-red-500 rounded-lg transition-colors"
+                    className="p-2 hover:bg-red-500/15 hover:text-red-400 rounded-lg transition-colors cursor-pointer shrink-0"
+                    title="Remove source material"
                   >
                     <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              {sourceImportError && (
+                <div className="p-2.5 rounded-lg bg-red-950/70 border border-red-600/40 text-[11px] text-red-200 flex items-start justify-between gap-2 leading-relaxed">
+                  <span>{sourceImportError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSourceImportError(null)}
+                    className="text-red-300 hover:text-white p-0.5 cursor-pointer shrink-0"
+                    aria-label="Dismiss import error"
+                  >
+                    <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
               )}
@@ -2203,7 +2425,7 @@ export default function App() {
                                 className="px-2.5 py-1.5 rounded bg-amber-600/25 hover:bg-amber-600/40 border border-amber-500/50 text-amber-100 font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
                               >
                                 <Volume2 className="w-3.5 h-3.5 text-amber-300" />
-                                <span>{isSpeakingAloud ? 'Stop Live Voice' : 'Use Live Voice'}</span>
+                                <span>{isSpeakingAloud ? 'Stop Free Browser Voice' : 'Listen Free (Browser Voice)'}</span>
                               </button>
                               <button
                                 type="button"
@@ -2298,9 +2520,16 @@ export default function App() {
                                     <Mic className="w-4 h-4 text-amber-400" />
                                   )}
                                   <span className="text-[11px] font-bold uppercase tracking-wider">
-                                    {isGeneratingAudio && audioProgressText?.startsWith('Slide')
-                                      ? audioProgressText
-                                      : `GENERATE ALL SLIDES AUDIO (${currentDiagrams.filter(d => d.audioUrl).length}/${currentDiagrams.length} READY)`}
+                                    {(() => {
+                                      if (isGeneratingAudio && audioProgressText?.startsWith('Slide')) {
+                                        return audioProgressText;
+                                      }
+                                      const savedCount = currentDiagrams.filter(d => d.audioUrl).length;
+                                      if (savedCount > 0 && savedCount < currentDiagrams.length) {
+                                        return `RESUME MISSING AUDIO (${savedCount}/${currentDiagrams.length} SAVED)`;
+                                      }
+                                      return `GENERATE ALL SLIDES AUDIO (${savedCount}/${currentDiagrams.length} READY)`;
+                                    })()}
                                   </span>
                                 </button>
                                 {currentDiagrams.some(d => d.audioUrl) && (
@@ -2495,6 +2724,7 @@ export default function App() {
               onClick={() => {
                 setStoredTextModel(textModelOverride || DEFAULT_TEXT_MODEL);
                 setStoredTtsModel(ttsModelOverride || 'auto');
+                setStoredUseAiBackgroundArt(useAiBackgroundArt);
                 setShowSettingsModal(false);
               }}
               className="absolute top-4 right-4 p-2 rounded-full bg-[#120a02] hover:bg-rattanakosin-gold/10 text-rattanakosin-gold hover:text-white transition-all cursor-pointer"
@@ -2507,21 +2737,21 @@ export default function App() {
                 <Settings className="w-8 h-8 text-rattanakosin-gold" />
               </div>
               <div>
-                <h2 className="text-xl sm:text-2xl font-bold font-display text-rattanakosin-gold tracking-tight">Model Config & Auto-Updater</h2>
-                <p className="text-[10px] sm:text-xs uppercase tracking-widest text-rattanakosin-100/50 font-mono">Live Catalog Discovery · 6-Hour Scheduler · Permission Quarantine</p>
+                <h2 className="text-xl sm:text-2xl font-bold font-display text-rattanakosin-gold tracking-tight">Model Config & Free-Tier Controls</h2>
+                <p className="text-[10px] sm:text-xs uppercase tracking-widest text-rattanakosin-100/50 font-mono">Free-Tier-First · Zero Idle Spend · Zero Firebase</p>
               </div>
             </div>
 
             <div className="space-y-6">
-              {/* Auto-Updater Live Status Panel */}
+              {/* Free-Tier Registry Status Panel */}
               <div className={`p-4 rounded-xl border space-y-3 ${
-                modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked)
+                modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.diagnosticCode === 'INVALID_API_KEY' || modelRegistry.allTextBlocked)
                   ? 'bg-red-950/50 border-red-600/50'
                   : 'bg-[#120a02] border-rattanakosin-gold/25'
               }`}>
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
-                    {modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked) ? (
+                    {modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.diagnosticCode === 'INVALID_API_KEY' || modelRegistry.allTextBlocked) ? (
                       <AlertTriangle className="w-5 h-5 text-red-400 shrink-0" />
                     ) : (
                       <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0" />
@@ -2529,24 +2759,26 @@ export default function App() {
                     <div>
                       <div className="flex items-center gap-2">
                         <span className="text-xs sm:text-sm font-bold text-rattanakosin-gold uppercase tracking-wider">
-                          Self-Healing Model Registry
+                          Model Registry
                         </span>
                         <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono uppercase ${
                           isRefreshingModels || modelRegistry?.isRefreshing
                             ? 'bg-amber-500/20 text-amber-300'
-                            : modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked)
+                            : modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.diagnosticCode === 'INVALID_API_KEY' || modelRegistry.allTextBlocked)
                             ? 'bg-red-500/20 text-red-300'
                             : 'bg-emerald-500/20 text-emerald-300'
                         }`}>
                           {isRefreshingModels || modelRegistry?.isRefreshing
-                            ? 'Probing...'
+                            ? 'Checking...'
+                            : modelRegistry?.diagnosticCode === 'INVALID_API_KEY'
+                            ? 'Invalid Key'
                             : modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked)
                             ? 'Key Blocked'
-                            : 'Auto-Synced'}
+                            : 'Zero Idle Spend'}
                         </span>
                       </div>
                       <p className="text-[10px] sm:text-[11px] font-mono text-rattanakosin-100/60 mt-0.5">
-                        Synced: {formatSyncTimestamp(modelRegistry?.lastUpdatedAt)} · Next check: {formatNextRunLabel(modelRegistry?.nextScheduledRefreshAt)} · Env: {modelRegistry?.environment || 'loading'}
+                        Last check: {formatSyncTimestamp(modelRegistry?.lastUpdatedAt)} · Idle polling: Off · Env: {modelRegistry?.environment || 'loading'}
                       </p>
                     </div>
                   </div>
@@ -2558,7 +2790,7 @@ export default function App() {
                     className="px-3.5 py-2 rounded-lg bg-rattanakosin-900 hover:bg-rattanakosin-gold/15 border border-rattanakosin-gold/40 text-rattanakosin-gold text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingModels || modelRegistry?.isRefreshing ? 'animate-spin' : ''}`} />
-                    <span>{isRefreshingModels || modelRegistry?.isRefreshing ? 'Refreshing & Probing...' : 'Refresh & Verify Now'}</span>
+                    <span>{isRefreshingModels || modelRegistry?.isRefreshing ? 'Checking Free Models...' : 'Refresh & Verify Now'}</span>
                   </button>
                 </div>
 
@@ -2566,7 +2798,6 @@ export default function App() {
                   <div className="grid grid-cols-3 gap-2 pt-1 text-[10px] font-mono">
                     {([
                       { key: 'text' as const, label: 'Text Tier' },
-                      { key: 'image' as const, label: 'Image Tier' },
                       { key: 'tts' as const, label: 'Voice Tier' },
                     ]).map(({ key, label }) => {
                       const list = modelRegistry.tiers[key] || [];
@@ -2580,12 +2811,21 @@ export default function App() {
                             {activeId ? formatShortModelLabel(activeId) : 'None available'}
                           </div>
                           <div className="flex items-center gap-2 text-[9px]">
-                            <span className="text-emerald-400">{verified} ok</span>
+                            <span className="text-emerald-400">{verified > 0 ? `${verified} verified` : 'Free-tier ready'}</span>
                             {blocked > 0 && <span className="text-red-400">{blocked} blocked</span>}
                           </div>
                         </div>
                       );
                     })}
+                    <div className="p-2.5 rounded-lg bg-black/30 border border-rattanakosin-gold/10 space-y-1">
+                      <div className="text-rattanakosin-gold/70 uppercase tracking-wider">Background Art</div>
+                      <div className="text-rattanakosin-50 font-semibold truncate">
+                        {useAiBackgroundArt ? 'AI Image (Paid)' : 'Procedural ($0)'}
+                      </div>
+                      <div className="text-[9px] text-emerald-400">
+                        {useAiBackgroundArt ? 'Opt-in enabled' : 'Zero API cost'}
+                      </div>
+                    </div>
                   </div>
                 )}
 
@@ -2593,40 +2833,65 @@ export default function App() {
                   <p className="text-xs text-red-300 font-mono">{registryError}</p>
                 )}
 
-                {modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.allTextBlocked) && (
+                {modelRegistry && (!modelRegistry.hasApiKey || modelRegistry.diagnosticCode === 'INVALID_API_KEY' || modelRegistry.allTextBlocked) && (
                   <div className="p-3.5 rounded-lg bg-red-950/85 border border-red-500/50 text-xs text-red-100 leading-relaxed space-y-2.5">
                     {!modelRegistry.hasApiKey ? (
                       <p>
-                        Server secret <code className="font-mono text-red-200">GEMINI_API_KEY</code> is missing in this environment. Add it in <strong>Settings &gt; Secrets</strong> and republish.
+                        Server secret <code className="font-mono text-red-200">GEMINI_API_KEY</code> is missing in this environment. Add a free Gemini API key in <strong>Settings &gt; Secrets</strong> (or your host&apos;s environment variables).
                       </p>
+                    ) : modelRegistry.diagnosticCode === 'INVALID_API_KEY' ? (
+                      <>
+                        <p className="font-semibold text-red-200">
+                          Google rejected the configured server key with <code className="font-mono">API_KEY_INVALID</code>.
+                        </p>
+                        <p className="text-red-100/90">
+                          The <code className="font-mono">GEMINI_API_KEY</code> currently saved in <strong>Settings &gt; Secrets</strong> appears to be revoked, expired, or mistyped. Replace it with an active free-tier key from Google AI Studio and click <strong>Refresh &amp; Verify Now</strong>.
+                        </p>
+                      </>
                     ) : (
                       <>
                         <p className="font-semibold text-red-200">
-                          Google Cloud returned <code className="font-mono">403 Permission denied (ACCESS_DENIED)</code> across all Gemini models.
+                          Google returned <code className="font-mono">403 Permission denied (ACCESS_DENIED)</code> across Gemini models.
                         </p>
                         <p className="text-red-100/90">
-                          In Google Cloud Console, <strong>Gemini API</strong> and <strong>Agent Platform API</strong> require a <strong>Service Account-bound Authorisation Key (Auth Key)</strong> and cannot be bundled on the same restricted Standard API key as <em>Blogger, Cloud Storage, or Cloud Text-to-Speech</em>.
+                          Verify that <code className="font-mono">GEMINI_API_KEY</code> in your server environment is an active Gemini API key with the Generative Language API enabled (and not a restricted third-party standard key).
                         </p>
-                        <details className="rounded-lg bg-black/35 border border-red-400/25 p-2.5 text-[11px]">
-                          <summary className="cursor-pointer font-bold text-rattanakosin-gold select-none">
-                            View Step-by-Step Cloud Console &amp; Branding Setup Checklist
-                          </summary>
-                          <div className="mt-2.5 space-y-2 text-rattanakosin-100/85">
-                            <div>
-                              <span className="font-bold text-rattanakosin-gold">1. Separate Your Standard Key:</span> On your existing key (e.g. <code className="font-mono">antigravity-api</code>), click <strong>Remove APIs requiring auth keys</strong> so it only restricts standard APIs (Blogger, Cloud TTS, Cloud STT, Cloud Storage), then click <strong>Rotate key</strong> and <strong>Save</strong>.
-                            </div>
-                            <div>
-                              <span className="font-bold text-rattanakosin-gold">2. Create a Dedicated Gemini Auth Key:</span> In <strong>APIs &amp; Services &rarr; Credentials &rarr; + Create credentials &rarr; API key</strong>, select <strong>ONLY Gemini API</strong> (and Agent Platform API if needed) under API restrictions. When only those are selected, the <strong>Bind to a service account</strong> dropdown appears. Bind your service account, save, and paste that new key into <strong>AI Studio &rarr; Settings &rarr; Secrets &rarr; GEMINI_API_KEY</strong>.
-                            </div>
-                            <div>
-                              <span className="font-bold text-rattanakosin-gold">3. Multi-App OAuth Branding Page Tip:</span> Google Cloud has one OAuth Branding screen per project (only shown for &ldquo;Sign in with Google&rdquo;). Set <strong>App name</strong> to your umbrella studio brand (e.g. <em>Buddha Magic Multimedia &amp; Publications</em>), use top-level <strong>Authorised domains</strong> (<code className="font-mono">ai.studio</code>, <code className="font-mono">run.app</code>, <code className="font-mono">firebaseapp.com</code>, <code className="font-mono">buddhamagic.net</code>, <code className="font-mono">ajarnspencer.com</code>), and fix any typo in <strong>Developer contact information</strong> (<code className="font-mono">ajarnspencer@gmail.com</code>).
-                            </div>
-                          </div>
-                        </details>
                       </>
                     )}
                   </div>
                 )}
+              </div>
+
+              {/* Background Art Cost Control Toggle */}
+              <div className="p-4 rounded-xl bg-[#120a02] border border-rattanakosin-gold/20 flex items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs sm:text-sm font-bold text-rattanakosin-gold uppercase tracking-wider">
+                      AI Background Art (Paid Tier Opt-In)
+                    </span>
+                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono ${useAiBackgroundArt ? 'bg-amber-500/20 text-amber-300' : 'bg-emerald-500/20 text-emerald-300'}`}>
+                      {useAiBackgroundArt ? 'Paid API Calls' : 'Free Procedural ($0)'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-rattanakosin-100/60 leading-relaxed">
+                    {useAiBackgroundArt
+                      ? 'Enabled: Calls paid Gemini image generation models for painted scene backgrounds (automatically falls back to procedural canvas if unavailable).'
+                      : 'Default Free Mode: Renders instant, style-matched thematic vector backgrounds locally with zero image-generation API cost.'}
+                  </p>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={useAiBackgroundArt}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setUseAiBackgroundArt(next);
+                      setStoredUseAiBackgroundArt(next);
+                    }}
+                    className="sr-only peer"
+                  />
+                  <div className="w-12 h-6 bg-[#1a1005] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-rattanakosin-gold/50 after:border-rattanakosin-gold/40 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-rattanakosin-600 peer-checked:after:bg-rattanakosin-gold border border-rattanakosin-gold/30"></div>
+                </label>
               </div>
 
               {/* Text & Logic Model Selection */}
@@ -2634,14 +2899,17 @@ export default function App() {
                 <div className="flex items-center justify-between">
                   <label className="block text-xs sm:text-sm font-bold uppercase tracking-wider text-rattanakosin-gold">Text & Logic Model (Brain)</label>
                   <span className="text-[10px] font-mono text-amber-400/80">
-                    Active: {!textModelOverride || textModelOverride === 'auto' ? `Auto (${modelRegistry?.activeDefaults.text || 'verifying'})` : textModelOverride}
+                    Active: {!textModelOverride || textModelOverride === 'auto' ? `Auto (${modelRegistry?.activeDefaults.text || 'gemini-4-hydrogen'})` : textModelOverride}
                   </span>
                 </div>
                 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setTextModelOverride('auto')}
+                    onClick={() => {
+                      setTextModelOverride('auto');
+                      setStoredTextModel('auto');
+                    }}
                     className={`p-3 rounded-xl border text-left transition-all cursor-pointer sm:col-span-2 ${
                       textModelOverride === 'auto' || !textModelOverride
                         ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
@@ -2649,11 +2917,14 @@ export default function App() {
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-rattanakosin-gold">Smart Auto-Managed (Best Verified Quality + Auto-Heal)</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono shrink-0">Recommended</span>
+                      <span className="text-xs font-bold text-rattanakosin-gold flex items-center gap-1.5">
+                        {(textModelOverride === 'auto' || !textModelOverride) && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                        Free-Tier Auto-Managed (Hydrogen → Flash Lite)
+                      </span>
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono shrink-0">Free Tier Default</span>
                     </div>
                     <p className="text-[10px] text-rattanakosin-100/60 mt-1">
-                      Automatically routes to the highest-quality live-verified model ({modelRegistry?.activeDefaults.text || 'discovering...'}) and quarantines blocked models.
+                      Routes to free-tier models first ({modelRegistry?.activeDefaults.text || 'gemini-4-hydrogen'}) and fails over automatically without calling paid Pro tiers unless selected below.
                     </p>
                   </button>
 
@@ -2664,6 +2935,7 @@ export default function App() {
                         displayName: m.name.split(' (')[0],
                         description: m.name,
                         tier: 'text',
+                        freeTier: m.id === 'gemini-4-hydrogen' || m.id === 'gemini-3.5-flash-lite',
                         status: 'unverified',
                         source: 'baseline',
                         qualityRank: 0,
@@ -2671,6 +2943,9 @@ export default function App() {
                       }))
                   ).map((entry) => {
                     const isSelected = textModelOverride === entry.id;
+                    const tierBadge = entry.freeTier
+                      ? { label: 'Free Tier', cls: 'bg-emerald-500/20 text-emerald-300' }
+                      : { label: 'Paid Opt-In', cls: 'bg-amber-500/15 text-amber-300' };
                     const statusBadge =
                       entry.status === 'verified'
                         ? { label: 'Verified', cls: 'bg-emerald-500/20 text-emerald-300' }
@@ -2678,13 +2953,16 @@ export default function App() {
                         ? { label: 'Quarantined', cls: 'bg-red-500/20 text-red-300' }
                         : entry.status === 'rate_limited'
                         ? { label: 'Rate Limited', cls: 'bg-amber-500/20 text-amber-300' }
-                        : { label: 'Ready', cls: 'bg-rattanakosin-gold/15 text-rattanakosin-gold/80' };
+                        : null;
 
                     return (
                       <button
                         key={entry.id}
                         type="button"
-                        onClick={() => setTextModelOverride(entry.id)}
+                        onClick={() => {
+                          setTextModelOverride(entry.id);
+                          setStoredTextModel(entry.id);
+                        }}
                         className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                           isSelected
                             ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
@@ -2693,11 +2971,21 @@ export default function App() {
                             : 'bg-[#120a02] border-rattanakosin-900 hover:border-rattanakosin-gold/40'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-rattanakosin-gold truncate">{entry.displayName}</span>
-                          <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${statusBadge.cls}`}>
-                            {statusBadge.label}
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-bold text-rattanakosin-gold truncate flex items-center gap-1.5">
+                            {isSelected && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                            <span className="truncate">{entry.displayName}</span>
                           </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono ${tierBadge.cls}`}>
+                              {tierBadge.label}
+                            </span>
+                            {statusBadge && (
+                              <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono ${statusBadge.cls}`}>
+                                {statusBadge.label}
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <p className="text-[10px] font-mono text-rattanakosin-100/50 mt-0.5 truncate">{entry.id}</p>
                         {entry.status === 'quarantined' && entry.lastError ? (
@@ -2714,7 +3002,11 @@ export default function App() {
                   <input 
                     type="text"
                     value={textModelOverride}
-                    onChange={(e) => setTextModelOverride(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTextModelOverride(val);
+                      setStoredTextModel(val.trim() || DEFAULT_TEXT_MODEL);
+                    }}
                     className="w-full px-4 py-2.5 rounded-xl bg-[#120a02] border border-rattanakosin-900 text-rattanakosin-50 focus:outline-none focus:ring-2 focus:ring-rattanakosin-gold font-mono text-xs sm:text-sm"
                     placeholder="Custom model ID or 'auto'"
                   />
@@ -2726,14 +3018,17 @@ export default function App() {
                 <div className="flex items-center justify-between">
                   <label className="block text-xs sm:text-sm font-bold uppercase tracking-wider text-rattanakosin-gold">Speech & Audio Engine (Voice)</label>
                   <span className="text-[10px] font-mono text-amber-400/80">
-                    Active: {!ttsModelOverride || ttsModelOverride === 'auto' ? `Auto (${modelRegistry?.activeDefaults.tts || 'verifying'})` : ttsModelOverride}
+                    Active: {!ttsModelOverride || ttsModelOverride === 'auto' ? `Auto (${modelRegistry?.activeDefaults.tts || 'gemini-3.8-flash-lite-tts'})` : ttsModelOverride}
                   </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setTtsModelOverride('auto')}
+                    onClick={() => {
+                      setTtsModelOverride('auto');
+                      setStoredTtsModel('auto');
+                    }}
                     className={`p-3 rounded-xl border text-left transition-all cursor-pointer sm:col-span-2 ${
                       ttsModelOverride === 'auto' || !ttsModelOverride
                         ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
@@ -2741,11 +3036,14 @@ export default function App() {
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-rattanakosin-gold">Smart Adaptive Cloud TTS (Auto Failover)</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono">Recommended</span>
+                      <span className="text-xs font-bold text-rattanakosin-gold flex items-center gap-1.5">
+                        {(ttsModelOverride === 'auto' || !ttsModelOverride) && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                        Free-Tier Adaptive Cloud TTS (Auto Failover)
+                      </span>
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono">Free Tier Default</span>
                     </div>
                     <p className="text-[10px] text-rattanakosin-100/60 mt-1">
-                      Automatically picks the highest-quality live-verified speech model and skips any blocked endpoints.
+                      Defaults to Gemini 3.8 Flash Lite TTS with automatic failover to Flash TTS.
                     </p>
                   </button>
 
@@ -2756,6 +3054,7 @@ export default function App() {
                         displayName: m.name.split(' (')[0],
                         description: m.name,
                         tier: 'tts',
+                        freeTier: true,
                         status: 'unverified',
                         source: 'baseline',
                         qualityRank: 0,
@@ -2768,13 +3067,16 @@ export default function App() {
                         ? { label: 'Verified', cls: 'bg-emerald-500/20 text-emerald-300' }
                         : entry.status === 'quarantined'
                         ? { label: 'Quarantined', cls: 'bg-red-500/20 text-red-300' }
-                        : { label: 'Ready', cls: 'bg-rattanakosin-gold/15 text-rattanakosin-gold/80' };
+                        : { label: 'Free Tier', cls: 'bg-emerald-500/15 text-emerald-300' };
 
                     return (
                       <button
                         key={entry.id}
                         type="button"
-                        onClick={() => setTtsModelOverride(entry.id)}
+                        onClick={() => {
+                          setTtsModelOverride(entry.id);
+                          setStoredTtsModel(entry.id);
+                        }}
                         className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                           isSelected
                             ? 'bg-amber-600/20 border-amber-500 shadow-md ring-1 ring-amber-500'
@@ -2784,7 +3086,10 @@ export default function App() {
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-rattanakosin-gold truncate">{entry.displayName}</span>
+                          <span className="text-xs font-bold text-rattanakosin-gold truncate flex items-center gap-1.5">
+                            {isSelected && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                            <span className="truncate">{entry.displayName}</span>
+                          </span>
                           <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${statusBadge.cls}`}>
                             {statusBadge.label}
                           </span>
@@ -2804,7 +3109,11 @@ export default function App() {
                   <input 
                     type="text"
                     value={ttsModelOverride}
-                    onChange={(e) => setTtsModelOverride(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTtsModelOverride(val);
+                      setStoredTtsModel(val.trim() || 'auto');
+                    }}
                     className="w-full px-4 py-2.5 rounded-xl bg-[#120a02] border border-rattanakosin-900 text-rattanakosin-50 focus:outline-none focus:ring-2 focus:ring-rattanakosin-gold font-mono text-xs sm:text-sm"
                     placeholder="Custom TTS model or 'auto'"
                   />
@@ -2816,7 +3125,7 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-rattanakosin-gold">Server & Voice Connection</h3>
-                    <p className="text-[11px] text-rattanakosin-100/60">Run an on-demand live probe against the cloud speech service.</p>
+                    <p className="text-[11px] text-rattanakosin-100/60">Run an on-demand live probe against the speech service (only runs when clicked).</p>
                   </div>
                   <button
                     type="button"
@@ -2859,6 +3168,7 @@ export default function App() {
                 onClick={() => {
                   setStoredTextModel(textModelOverride || DEFAULT_TEXT_MODEL);
                   setStoredTtsModel(ttsModelOverride || 'auto');
+                  setStoredUseAiBackgroundArt(useAiBackgroundArt);
                   setShowSettingsModal(false);
                 }}
                 className="px-6 py-3 rounded-xl bg-rattanakosin-600 hover:bg-rattanakosin-500 transition-colors text-white font-bold text-xs sm:text-sm uppercase tracking-widest cursor-pointer shadow-lg"

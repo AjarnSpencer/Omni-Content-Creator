@@ -276,10 +276,24 @@ export interface Message {
   content: string;
 }
 
+export type SourceFormat =
+  | 'pdf'
+  | 'docx'
+  | 'odt'
+  | 'pptx'
+  | 'md'
+  | 'txt'
+  | 'gdoc'
+  | 'image'
+  | 'other';
+
 export interface Attachment {
   type: 'image' | 'text' | 'pdf';
   mimeType: string;
   data: string;
+  sourceFormat?: SourceFormat;
+  sourceOrigin?: 'local' | 'google_docs_url';
+  summaryMeta?: string;
 }
 
 export type ModelTier = 'text' | 'image' | 'tts';
@@ -291,6 +305,7 @@ export interface ModelEntry {
   displayName: string;
   description?: string;
   tier: ModelTier;
+  freeTier?: boolean;
   status: ModelHealthStatus;
   source: 'discovered' | 'baseline' | 'both';
   qualityRank: number;
@@ -306,6 +321,7 @@ export interface RegistrySnapshot {
   lastUpdatedAt: string | null;
   nextScheduledRefreshAt: string | null;
   refreshIntervalMs: number;
+  idleProbingDisabled?: boolean;
   catalogDiscoveryOk: boolean;
   catalogDiscoveryError?: string;
   discoveredCount: number;
@@ -322,6 +338,11 @@ export interface RegistrySnapshot {
   allTextBlocked: boolean;
   allImageBlocked: boolean;
   allTtsBlocked: boolean;
-  diagnosticCode?: 'MISSING_API_KEY' | 'GCP_AUTH_KEY_RESTRICTION_CONFLICT' | 'ALL_MODELS_QUARANTINED' | null;
+  diagnosticCode?:
+    | 'MISSING_API_KEY'
+    | 'INVALID_API_KEY'
+    | 'GCP_AUTH_KEY_RESTRICTION_CONFLICT'
+    | 'ALL_MODELS_QUARANTINED'
+    | null;
 }
 

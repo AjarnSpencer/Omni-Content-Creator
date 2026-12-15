@@ -9,22 +9,22 @@
 import type { ModelTier, RegistrySnapshot } from '../types';
 
 export const IMAGE_GENERATION_TIER: readonly string[] = [
-  'gemini-3-pro-image',
-  'gemini-nano-banana-2.1',
   'gemini-3.1-flash-lite-image',
+  'gemini-3-pro-image',
+  'gemini-nano-banana-3',
 ];
 
 export const TTS_AUDIO_TIER: readonly string[] = [
-  'gemini-3.8-flash-tts',
   'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
 ];
 
 export const TEXT_GENERATION_TIER: readonly string[] = [
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
   'gemini-4-neon',
   'gemini-4-argon',
   'gemini-4-carbon',
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
 ];
 
 const STATIC_FALLBACKS: Record<ModelTier, readonly string[]> = {
@@ -118,11 +118,21 @@ export interface TierExecutionResult<T> {
   modelUsed: string;
 }
 
+export const isInvalidApiKeyError = (error: any): boolean => {
+  if (!error) return false;
+  const msg = (error.message || '').toLowerCase();
+  return (
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('invalid api key')
+  );
+};
+
 /**
  * Checks if an error is a candidate for model failover (e.g. model deprecated, sunset, unsupported, or permission-blocked).
  */
 export const isFailoverCandidateError = (error: any): boolean => {
-  if (!error) return false;
+  if (!error || isInvalidApiKeyError(error)) return false;
   const status = error.status || error.statusCode;
   const msg = (error.message || '').toLowerCase();
 
@@ -147,6 +157,7 @@ export const isFailoverCandidateError = (error: any): boolean => {
 };
 
 function isPermissionOrNotFoundError(error: any): boolean {
+  if (isInvalidApiKeyError(error)) return false;
   const status = error?.status || error?.statusCode;
   const msg = (error?.message || '').toLowerCase();
   return (
@@ -181,6 +192,18 @@ function buildOrderedCandidates(
   }
 
   return [normalizedPref, ...liveList.filter((m) => m !== normalizedPref)];
+}
+
+export function isDailyQuotaError(error: any): boolean {
+  const msg = String(error?.message || error || '').toLowerCase();
+  return (
+    msg.includes('per day') ||
+    msg.includes('perday') ||
+    msg.includes('requests per day') ||
+    msg.includes('free_tier_requests') ||
+    msg.includes('limit: 0') ||
+    (msg.includes('exceeded your current quota') && msg.includes('limit:'))
+  );
 }
 
 /**
@@ -224,6 +247,13 @@ export async function executeTierWithFailover<T>(
         const result = await fn(model);
         return { result, modelUsed: model };
       } catch (err: any) {
+        if (isInvalidApiKeyError(err)) {
+          const keyErr: any = new Error(
+            'The server GEMINI_API_KEY was rejected as invalid or revoked (API_KEY_INVALID). Open Settings > Secrets and set a valid Gemini API key, then retry.'
+          );
+          keyErr.status = 400;
+          throw keyErr;
+        }
         console.warn(`[ModelOrchestrator] Model ${model} in ${tierName} failed:`, err.message || err);
         errors.push({
           model,
@@ -273,7 +303,20 @@ export async function executeTierWithFailover<T>(
       return e.status === 403 || msg.includes('permission denied') || msg.includes('forbidden');
     });
 
+  const allDailyQuota =
+    errors.length > 0 &&
+    errors.every((e) => isDailyQuotaError(e.error));
+
   const errorSummary = errors.map((e) => `[${e.model}: ${e.error}]`).join(', ');
+  if (allDailyQuota) {
+    const quotaErr: any = new Error(
+      `Free-Tier Daily Quota Limit reached for ${tierName} (${errors.map(e => e.model).join(', ')} — Google Free Tier caps TTS at 10 requests/day per model). Any already-generated slides are still saved.`
+    );
+    quotaErr.status = 429;
+    quotaErr.isDailyQuota = true;
+    throw quotaErr;
+  }
+
   if (allPermissionDenied) {
     throw new Error(
       `All available models in ${tierName} were denied by the Gemini API (403 Permission Denied). Your deployed environment's GEMINI_API_KEY in Settings > Secrets appears restricted or lacks Generative Language API / billing access. Details: ${errorSummary}`

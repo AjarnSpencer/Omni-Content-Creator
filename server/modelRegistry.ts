@@ -1,24 +1,23 @@
 /**
- * Self-Healing Gemini Model Registry & 6-Hour Auto-Updater
+ * Free-Tier-First Gemini Model Registry (Zero Idle Spend)
  *
- * - Runs automatically on server startup and every 6 hours (with overlap guard).
- * - Discovers live models from Google via ai.models.list() and merges with curated active baselines.
- * - Filters out strictly deprecated legacy models and non-applicable modalities.
- * - Ranks candidates quality-first (best flagship writer/image/voice down to fast resilient fallbacks).
- * - Executes lightweight live permission probes so 403/404-blocked models on any deployment key are
- *   quarantined and automatically skipped.
- * - Supports instant runtime quarantine & debounced auto-heal whenever a live request hits 403/404.
+ * - Ranks free-tier Gemini models first (gemini-4-hydrogen, gemini-3.1-flash-lite,
+ *   gemini-3.8-flash-lite-tts, gemini-3.8-flash-tts) while keeping paid Pro & AI Image
+ *   models strictly opt-in.
+ * - Zero idle background API probing: no boot-time generation probes and no 6-hour
+ *   background billing timers. Users can run manual verification on demand, and runtime
+ *   errors still quarantine blocked models and fail over automatically.
  */
 
 import { GoogleGenAI } from '@google/genai';
 import type { ModelEntry, ModelHealthStatus, ModelTier, RegistrySnapshot } from '../types';
 
-export const REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
-const AUTO_HEAL_COOLDOWN_MS = 60 * 1000; // 60 seconds between automatic error-triggered sweeps
+export const REFRESH_INTERVAL_MS = 0; // Disabled by default for zero idle API spend
+const AUTO_HEAL_COOLDOWN_MS = 60 * 1000;
 const MAX_PROBES_PER_TIER = {
-  text: 8,
-  image: 4,
-  tts: 4,
+  text: 3,
+  image: 2,
+  tts: 2,
 } as const;
 const TARGET_VERIFIED_PER_TIER = {
   text: 2,
@@ -31,84 +30,95 @@ interface BaselineSpec {
   displayName: string;
   description: string;
   tier: ModelTier;
+  freeTier: boolean;
   baseRank: number;
 }
 
 const CURATED_BASELINES: BaselineSpec[] = [
-  // Text & Logic Tier (Quality-first with fast/free fallbacks)
+  // Text & Logic Tier (Free-Tier First; Paid Pro Models Opt-In)
+  {
+    id: 'gemini-4-hydrogen',
+    displayName: 'Gemini 4 Hydrogen',
+    description: 'Free-tier fast & resilient Gemini 4 Flash for infographics & narratives.',
+    tier: 'text',
+    freeTier: true,
+    baseRank: 1000,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    displayName: 'Gemini 3.5 Flash Lite',
+    description: 'Free-tier high-availability fallback for broad API key compatibility.',
+    tier: 'text',
+    freeTier: true,
+    baseRank: 960,
+  },
   {
     id: 'gemini-4-neon',
     displayName: 'Gemini 4 Neon',
-    description: 'Flagship Pro prose author with sharp editorial style.',
+    description: 'Paid Pro tier — flagship editorial writer (opt-in).',
     tier: 'text',
-    baseRank: 1000,
+    freeTier: false,
+    baseRank: 860,
   },
   {
     id: 'gemini-4-argon',
     displayName: 'Gemini 4 Argon',
-    description: 'High-precision reasoning for intricate scholarly planning.',
+    description: 'Paid Pro tier — intricate scholarly reasoning (opt-in).',
     tier: 'text',
-    baseRank: 950,
+    freeTier: false,
+    baseRank: 840,
   },
   {
     id: 'gemini-4-carbon',
     displayName: 'Gemini 4 Carbon',
-    description: 'Deep reasoning for philosophical & architectural design.',
+    description: 'Paid Pro tier — deep architectural reasoning (opt-in).',
     tier: 'text',
-    baseRank: 930,
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    displayName: 'Gemini 4 Hydrogen',
-    description: 'Fast, resilient Gemini 4 Flash for crisp infographics & narratives.',
-    tier: 'text',
-    baseRank: 890,
-  },
-  {
-    id: 'gemini-3.1-flash-lite',
-    displayName: 'Gemini 3.1 Flash Lite',
-    description: 'High-availability fast fallback for broad API key compatibility.',
-    tier: 'text',
-    baseRank: 760,
+    freeTier: false,
+    baseRank: 820,
   },
 
-  // Image Generation Tier
-  {
-    id: 'gemini-3-pro-image',
-    displayName: 'Gemini 3 Pro Image',
-    description: 'High-detail museum-grade visual art generation.',
-    tier: 'image',
-    baseRank: 980,
-  },
-  {
-    id: 'gemini-nano-banana-2.1',
-    displayName: 'Nano Banana 2.1',
-    description: 'High-resolution 1K–4K art & illustration synthesis.',
-    tier: 'image',
-    baseRank: 950,
-  },
-  {
-    id: 'gemini-3.1-flash-lite-image',
-    displayName: 'Gemini 3.1 Flash Lite Image',
-    description: 'Fast, reliable visual background generation.',
-    tier: 'image',
-    baseRank: 860,
-  },
-
-  // Speech / TTS Tier
-  {
-    id: 'gemini-3.8-flash-tts',
-    displayName: 'Gemini 3.8 Flash TTS',
-    description: 'Flagship expressive voice design & narrative pacing.',
-    tier: 'tts',
-    baseRank: 960,
-  },
+  // Speech / TTS Tier (Free-Tier First)
   {
     id: 'gemini-3.8-flash-lite-tts',
     displayName: 'Gemini 3.8 Flash Lite TTS',
-    description: 'Low-latency, high-efficiency cloud speech synthesis.',
+    description: 'Free-tier low-latency, high-efficiency cloud speech synthesis.',
     tier: 'tts',
-    baseRank: 940,
+    freeTier: true,
+    baseRank: 1000,
+  },
+  {
+    id: 'gemini-3.8-flash-tts',
+    displayName: 'Gemini 3.8 Flash TTS',
+    description: 'Free-tier expressive voice design & narrative pacing.',
+    tier: 'tts',
+    freeTier: true,
+    baseRank: 960,
+  },
+
+  // Image Generation Tier (Strictly Opt-In Paid Tier — Procedural Canvas Used by Default)
+  {
+    id: 'gemini-3.1-flash-lite-image',
+    displayName: 'Gemini 3.1 Flash Lite Image',
+    description: 'Paid tier opt-in — fast visual background generation.',
+    tier: 'image',
+    freeTier: false,
+    baseRank: 900,
+  },
+  {
+    id: 'gemini-3-pro-image',
+    displayName: 'Gemini 3 Pro Image',
+    description: 'Paid tier opt-in — high-detail visual art generation.',
+    tier: 'image',
+    freeTier: false,
+    baseRank: 880,
+  },
+  {
+    id: 'gemini-nano-banana-3',
+    displayName: 'Nano Banana 3',
+    description: 'Paid tier opt-in — high-resolution art & illustration synthesis.',
+    tier: 'image',
+    freeTier: false,
+    baseRank: 860,
   },
 ];
 
@@ -161,8 +171,18 @@ function classifyTier(modelId: string): ModelTier | null {
   const lower = modelId.toLowerCase();
   if (lower.includes('-tts')) return 'tts';
   if (lower.includes('-image') || lower.includes('nano-banana')) return 'image';
-  // General text/multimodal generation models
   return 'text';
+}
+
+function inferFreeTier(modelId: string, tier: ModelTier): boolean {
+  const baseline = CURATED_BASELINES.find((b) => b.id === modelId);
+  if (baseline) return baseline.freeTier;
+  if (tier === 'image') return false;
+  const lower = modelId.toLowerCase();
+  if (lower.includes('neon') || lower.includes('argon') || lower.includes('carbon') || lower.includes('-pro')) {
+    return false;
+  }
+  return lower.includes('hydrogen') || lower.includes('flash');
 }
 
 function formatFriendlyName(modelId: string, apiDisplayName?: string): string {
@@ -180,45 +200,46 @@ function formatFriendlyName(modelId: string, apiDisplayName?: string): string {
 }
 
 /**
- * Computes a quality-first priority score so newer generations and higher-capability
- * variants rank ahead of lighter fallbacks within each tier.
+ * Computes a free-tier-first priority score so free-tier eligible models rank ahead
+ * of paid Pro models by default, preventing surprise billing on standard API keys.
  */
 function computeQualityRank(modelId: string, tier: ModelTier): number {
   const baseline = CURATED_BASELINES.find((b) => b.id === modelId);
   if (baseline) return baseline.baseRank;
 
   const lower = modelId.toLowerCase();
-  let versionScore = 500;
+  const isFree = inferFreeTier(modelId, tier);
+  let versionScore = 400;
   const verMatch = lower.match(/gemini-(\d+)(?:\.(\d+))?/);
   if (verMatch) {
     const major = parseInt(verMatch[1], 10);
     const minor = verMatch[2] ? parseInt(verMatch[2], 10) : 0;
-    versionScore = major * 200 + minor * 15;
+    versionScore = major * 120 + minor * 10;
   }
 
   let familyBonus = 40;
   if (tier === 'text') {
-    if (lower.includes('neon')) familyBonus = 180;
-    else if (lower.includes('argon')) familyBonus = 150;
-    else if (lower.includes('carbon')) familyBonus = 140;
-    else if (lower.includes('pro')) familyBonus = 120;
-    else if (lower.includes('hydrogen')) familyBonus = 95;
-    else if (lower.includes('flash-lite')) familyBonus = 30;
-    else if (lower.includes('flash')) familyBonus = 75;
+    if (lower.includes('hydrogen')) familyBonus = 220;
+    else if (lower.includes('flash-lite')) familyBonus = 190;
+    else if (lower.includes('flash')) familyBonus = 175;
+    else if (lower.includes('neon')) familyBonus = 110;
+    else if (lower.includes('argon')) familyBonus = 95;
+    else if (lower.includes('carbon')) familyBonus = 85;
+    else if (lower.includes('pro')) familyBonus = 80;
   } else if (tier === 'image') {
-    if (lower.includes('pro')) familyBonus = 150;
-    else if (lower.includes('nano-banana')) familyBonus = 135;
-    else if (lower.includes('flash-lite')) familyBonus = 60;
-    else if (lower.includes('flash')) familyBonus = 90;
-  } else if (tier === 'tts') {
-    if (lower.includes('pro')) familyBonus = 150;
-    else if (lower.includes('flash-lite')) familyBonus = 100;
+    if (lower.includes('flash-lite')) familyBonus = 140;
     else if (lower.includes('flash')) familyBonus = 120;
+    else if (lower.includes('pro')) familyBonus = 110;
+    else if (lower.includes('nano-banana')) familyBonus = 100;
+  } else if (tier === 'tts') {
+    if (lower.includes('flash-lite')) familyBonus = 200;
+    else if (lower.includes('flash')) familyBonus = 180;
+    else if (lower.includes('pro')) familyBonus = 90;
   }
 
-  // Prefer stable aliases over dated/exp snapshots slightly when version & family match
+  const freeTierBonus = isFree ? 200 : 0;
   const previewPenalty = lower.includes('-exp') ? -15 : lower.includes('-preview') ? -5 : 0;
-  return versionScore + familyBonus + previewPenalty;
+  return versionScore + familyBonus + freeTierBonus + previewPenalty;
 }
 
 function sortEntries(entries: ModelEntry[]): ModelEntry[] {
@@ -229,7 +250,19 @@ function sortEntries(entries: ModelEntry[]): ModelEntry[] {
   });
 }
 
+function isInvalidApiKeyMessage(message: string): boolean {
+  const lower = (message || '').toLowerCase();
+  return (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key')
+  );
+}
+
 function classifyErrorStatus(status: number, message: string): ModelHealthStatus {
+  if (isInvalidApiKeyMessage(message)) {
+    return 'unverified';
+  }
   const lower = (message || '').toLowerCase();
   if (
     status === 403 ||
@@ -259,6 +292,12 @@ export interface UpstreamErrorExtractor {
   (error: any): { status: number; message: string };
 }
 
+export interface RefreshOptions {
+  probeText?: boolean;
+  probeTts?: boolean;
+  probeImage?: boolean;
+}
+
 export class ModelRegistryService {
   private entries = new Map<string, ModelEntry>();
   private isRefreshing = false;
@@ -267,9 +306,9 @@ export class ModelRegistryService {
   private nextScheduledRefreshAt: string | null = null;
   private catalogDiscoveryOk = false;
   private catalogDiscoveryError: string | undefined;
+  private invalidApiKeyDetected = false;
   private discoveredCount = 0;
   private lastAutoHealTriggeredAt = 0;
-  private schedulerTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly createClient: GeminiClientFactory,
@@ -286,6 +325,7 @@ export class ModelRegistryService {
           displayName: spec.displayName,
           description: spec.description,
           tier: spec.tier,
+          freeTier: spec.freeTier,
           status: 'unverified',
           source: 'baseline',
           qualityRank: spec.baseRank,
@@ -295,29 +335,14 @@ export class ModelRegistryService {
     }
   }
 
+  /**
+   * Zero-idle-spend mode: intentionally does NOT launch background timers or boot-time
+   * paid probes. Catalog discovery & verification run only when explicitly requested
+   * by the user or reactively when a live generation request fails.
+   */
   public startScheduler(): void {
-    if (this.schedulerTimer) return;
-
-    this.nextScheduledRefreshAt = new Date(Date.now() + REFRESH_INTERVAL_MS).toISOString();
-
-    // Non-blocking boot discovery + permission probe
-    setTimeout(() => {
-      this.refresh('boot').catch((err) => {
-        console.warn('[ModelRegistry] Boot refresh failed:', err?.message || err);
-      });
-    }, 300);
-
-    // 6-hour recurring auto-updater
-    this.schedulerTimer = setInterval(() => {
-      this.nextScheduledRefreshAt = new Date(Date.now() + REFRESH_INTERVAL_MS).toISOString();
-      this.refresh('scheduled-6h').catch((err) => {
-        console.warn('[ModelRegistry] Scheduled 6h refresh failed:', err?.message || err);
-      });
-    }, REFRESH_INTERVAL_MS);
-
-    if (typeof this.schedulerTimer.unref === 'function') {
-      this.schedulerTimer.unref();
-    }
+    this.nextScheduledRefreshAt = null;
+    console.log('[ModelRegistry] Initialized in Free-Tier-First / Zero-Idle-Spend mode (automatic background probing disabled).');
   }
 
   public getSnapshot(): RegistrySnapshot {
@@ -329,6 +354,10 @@ export class ModelRegistryService {
     const tts = sortEntries(allEntries.filter((e) => e.tier === 'tts'));
 
     const pickActive = (list: ModelEntry[]): string | null => {
+      const verifiedFree = list.find((m) => m.status === 'verified' && m.freeTier);
+      if (verifiedFree) return verifiedFree.id;
+      const unblockedFree = list.find((m) => m.status !== 'quarantined' && m.freeTier);
+      if (unblockedFree) return unblockedFree.id;
       const verified = list.find((m) => m.status === 'verified');
       if (verified) return verified.id;
       const nonQuarantined = list.find((m) => m.status !== 'quarantined');
@@ -345,6 +374,8 @@ export class ModelRegistryService {
     let diagnosticCode: RegistrySnapshot['diagnosticCode'] = null;
     if (!hasApiKey) {
       diagnosticCode = 'MISSING_API_KEY';
+    } else if (this.invalidApiKeyDetected) {
+      diagnosticCode = 'INVALID_API_KEY';
     } else if (allTextBlocked) {
       const hasAccessDenied = text.some((m) => {
         const err = (m.lastError || '').toLowerCase();
@@ -366,6 +397,7 @@ export class ModelRegistryService {
       lastUpdatedAt: this.lastUpdatedAt,
       nextScheduledRefreshAt: this.nextScheduledRefreshAt,
       refreshIntervalMs: REFRESH_INTERVAL_MS,
+      idleProbingDisabled: true,
       catalogDiscoveryOk: this.catalogDiscoveryOk,
       catalogDiscoveryError: this.catalogDiscoveryError,
       discoveredCount: this.discoveredCount,
@@ -383,6 +415,7 @@ export class ModelRegistryService {
   }
 
   public reportModelSuccess(rawModelId: string): void {
+    this.invalidApiKeyDetected = false;
     const id = normalizeModelId(rawModelId);
     if (!id || isDeprecatedOrExcluded(id)) return;
     const existing = this.entries.get(id);
@@ -399,6 +432,7 @@ export class ModelRegistryService {
           id,
           displayName: formatFriendlyName(id),
           tier,
+          freeTier: inferFreeTier(id, tier),
           status: 'verified',
           source: 'discovered',
           qualityRank: computeQualityRank(id, tier),
@@ -410,6 +444,11 @@ export class ModelRegistryService {
   }
 
   public reportModelError(rawModelId: string, status: number, message: string): void {
+    if (isInvalidApiKeyMessage(message)) {
+      this.invalidApiKeyDetected = true;
+      this.catalogDiscoveryError = message;
+      return;
+    }
     const id = normalizeModelId(rawModelId);
     if (!id) return;
     const nextHealth = classifyErrorStatus(status, message);
@@ -423,6 +462,7 @@ export class ModelRegistryService {
         id,
         displayName: formatFriendlyName(id),
         tier,
+        freeTier: inferFreeTier(id, tier),
         status: nextHealth,
         source: 'discovered',
         qualityRank: computeQualityRank(id, tier),
@@ -438,26 +478,32 @@ export class ModelRegistryService {
       entry.lastStatus = status;
     }
 
-    // Trigger debounced background auto-heal whenever a model gets quarantined at runtime
+    // Reactive catalog-only discovery when a model gets quarantined at runtime (zero paid probe spend)
     if (nextHealth === 'quarantined') {
       const elapsed = Date.now() - this.lastAutoHealTriggeredAt;
       if (!this.isRefreshing && elapsed >= AUTO_HEAL_COOLDOWN_MS) {
         this.lastAutoHealTriggeredAt = Date.now();
-        console.warn(`[ModelRegistry] Quarantined ${id} (${status}). Triggering background auto-heal...`);
-        this.refresh(`auto-heal:${id}`).catch((err) => {
+        console.warn(`[ModelRegistry] Quarantined ${id} (${status}). Refreshing live model list (zero paid probes)...`);
+        this.refresh(`auto-heal:${id}`, { probeText: false, probeTts: false, probeImage: false }).catch((err) => {
           console.warn('[ModelRegistry] Auto-heal refresh error:', err?.message || err);
         });
       }
     }
   }
 
-  public async refresh(reason: string = 'manual'): Promise<RegistrySnapshot> {
+  public async refresh(reason: string = 'manual', options?: RefreshOptions): Promise<RegistrySnapshot> {
     if (this.activeRefreshPromise) {
       return this.activeRefreshPromise;
     }
 
+    const effectiveOptions: RefreshOptions = {
+      probeText: options?.probeText ?? (reason === 'manual'),
+      probeTts: options?.probeTts ?? false,
+      probeImage: options?.probeImage ?? false,
+    };
+
     this.isRefreshing = true;
-    this.activeRefreshPromise = this.runRefreshCycle(reason).finally(() => {
+    this.activeRefreshPromise = this.runRefreshCycle(reason, effectiveOptions).finally(() => {
       this.isRefreshing = false;
       this.activeRefreshPromise = null;
     });
@@ -465,7 +511,7 @@ export class ModelRegistryService {
     return this.activeRefreshPromise;
   }
 
-  private async runRefreshCycle(reason: string): Promise<RegistrySnapshot> {
+  private async runRefreshCycle(reason: string, options: RefreshOptions): Promise<RegistrySnapshot> {
     console.log(`[ModelRegistry] Starting refresh cycle (${reason})...`);
     this.seedBaselines();
 
@@ -476,24 +522,28 @@ export class ModelRegistryService {
       this.catalogDiscoveryOk = false;
       this.catalogDiscoveryError = 'GEMINI_API_KEY is missing in this server environment (Settings > Secrets).';
       this.lastUpdatedAt = now;
-      this.nextScheduledRefreshAt = new Date(Date.now() + REFRESH_INTERVAL_MS).toISOString();
       return this.getSnapshot();
     }
 
-    // 1. Live Catalog Discovery via ai.models.list()
+    // 1. Free Catalog Discovery via ai.models.list() (zero token spend)
     await this.discoverLiveModels(ai);
 
-    // 2. Lightweight Live Permission Probing across Text, TTS, and Image tiers
-    await this.probeTier(ai, 'text');
-    await this.probeTier(ai, 'tts');
-    await this.probeTier(ai, 'image');
+    // 2. Lightweight Free-Tier Text Probe only when explicitly requested (never probes paid image/TTS automatically)
+    if (options.probeText) {
+      await this.probeTier(ai, 'text', true);
+    }
+    if (options.probeTts) {
+      await this.probeTier(ai, 'tts', true);
+    }
+    if (options.probeImage) {
+      await this.probeTier(ai, 'image', false);
+    }
 
     this.lastUpdatedAt = new Date().toISOString();
-    this.nextScheduledRefreshAt = new Date(Date.now() + REFRESH_INTERVAL_MS).toISOString();
 
     const snap = this.getSnapshot();
     console.log(
-      `[ModelRegistry] Refresh (${reason}) complete. Active defaults -> text: ${snap.activeDefaults.text}, image: ${snap.activeDefaults.image}, tts: ${snap.activeDefaults.tts}`
+      `[ModelRegistry] Refresh (${reason}) complete. Active defaults -> text: ${snap.activeDefaults.text}, tts: ${snap.activeDefaults.tts} (AI image opt-in)`
     );
     return snap;
   }
@@ -539,6 +589,7 @@ export class ModelRegistryService {
             displayName,
             description,
             tier,
+            freeTier: inferFreeTier(id, tier),
             status: 'unverified',
             source: 'discovered',
             qualityRank: computeQualityRank(id, tier),
@@ -558,17 +609,15 @@ export class ModelRegistryService {
     }
   }
 
-  private async probeTier(ai: GoogleGenAI, tier: ModelTier): Promise<void> {
-    // Always re-evaluate top quality-ranked candidates fresh on each refresh cycle
+  private async probeTier(ai: GoogleGenAI, tier: ModelTier, freeTierOnly: boolean): Promise<void> {
     const candidates = Array.from(this.entries.values())
-      .filter((e) => e.tier === tier)
+      .filter((e) => e.tier === tier && (!freeTierOnly || e.freeTier))
       .sort((a, b) => b.qualityRank - a.qualityRank)
       .slice(0, MAX_PROBES_PER_TIER[tier]);
 
     let verifiedCount = 0;
 
     for (const candidate of candidates) {
-      // Stop probing once we have confirmed enough top-ranked working models for this tier
       if (verifiedCount >= TARGET_VERIFIED_PER_TIER[tier]) {
         break;
       }
@@ -578,7 +627,7 @@ export class ModelRegistryService {
         if (tier === 'text') {
           const response = await ai.models.generateContent({
             model: candidate.id,
-            contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }],
+            contents: [{ role: 'user', parts: [{ text: 'OK' }] }],
           });
           const hasText = Boolean(
             response.text ||
@@ -610,7 +659,7 @@ export class ModelRegistryService {
           const response = await ai.models.generateContent({
             model: candidate.id,
             contents: {
-              parts: [{ text: 'Single minimal gold circle on dark matte obsidian background. No text.' }],
+              parts: [{ text: 'Minimal gold circle on matte obsidian background. No text.' }],
             },
             config: {
               imageConfig: {
@@ -630,9 +679,15 @@ export class ModelRegistryService {
         candidate.lastCheckedAt = checkedAt;
         candidate.lastStatus = 200;
         candidate.lastError = undefined;
+        this.invalidApiKeyDetected = false;
         verifiedCount++;
       } catch (err: any) {
         const { status, message } = this.extractError(err);
+        if (isInvalidApiKeyMessage(message)) {
+          this.invalidApiKeyDetected = true;
+          this.catalogDiscoveryError = message;
+          break;
+        }
         candidate.status = classifyErrorStatus(status, message);
         candidate.lastCheckedAt = checkedAt;
         candidate.lastStatus = status;

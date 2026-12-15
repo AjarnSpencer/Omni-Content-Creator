@@ -17,19 +17,20 @@ export {
 };
 
 const TTS_MODEL_STORAGE_KEY = 'gemini_tts_model_name';
-const TEXT_MODEL_STORAGE_KEY = 'gemini_text_model_v5_auto';
+const TEXT_MODEL_STORAGE_KEY = 'gemini_text_model_v6_free_auto';
+const USE_AI_BACKGROUND_ART_KEY = 'omni_use_ai_background_art_v1';
 
 export const DEFAULT_TEXT_MODEL = 'auto';
 export const DEFAULT_TTS_MODEL = 'auto';
 export const DEFAULT_IMAGE_MODEL = 'auto';
 
 export const SUPPORTED_TEXT_MODELS = [
-  { id: 'auto', name: 'Smart Auto-Managed (Best Verified Quality + Auto-Heal)' },
-  { id: 'gemini-4-neon', name: 'Gemini 4 Neon (Flagship Pro Writer)' },
-  { id: 'gemini-4-argon', name: 'Gemini 4 Argon (Complex Reasoning & Multi-Step Tasks)' },
-  { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon (Deep Reasoning & Architecture)' },
-  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (Fast & Resilient Flash)' },
-  { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite (Broad-Access Fast Fallback)' }
+  { id: 'auto', name: 'Free-Tier Auto (Gemini 4 Hydrogen → Flash Lite)' },
+  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (Free-Tier Fast & Resilient Flash)' },
+  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite (Free-Tier Broad-Access Fallback)' },
+  { id: 'gemini-4-neon', name: 'Gemini 4 Neon (Paid Pro Opt-In — Flagship Editorial)' },
+  { id: 'gemini-4-argon', name: 'Gemini 4 Argon (Paid Pro Opt-In — Scholarly Reasoning)' },
+  { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon (Paid Pro Opt-In — Deep Architecture)' }
 ];
 
 export const WRITING_TONE_PRESETS: Record<WritingTone, { label: string; guidance: string }> = {
@@ -52,9 +53,9 @@ export const WRITING_TONE_PRESETS: Record<WritingTone, { label: string; guidance
 };
 
 export const SUPPORTED_TTS_MODELS = [
-  { id: 'auto', name: 'Smart Adaptive Audio (Gemini 3.8 Flash Lite TTS + Automatic Failover)' },
-  { id: 'gemini-3.8-flash-lite-tts', name: 'Gemini 3.8 Flash Lite TTS (High-Efficiency Official Voice)' },
-  { id: 'gemini-3.8-flash-tts', name: 'Gemini 3.8 Flash TTS (Flagship Voice Design & Screenplay)' }
+  { id: 'auto', name: 'Free-Tier Adaptive Voice (Gemini 3.8 Flash Lite TTS → Flash TTS)' },
+  { id: 'gemini-3.8-flash-lite-tts', name: 'Gemini 3.8 Flash Lite TTS (Free-Tier High-Efficiency Voice)' },
+  { id: 'gemini-3.8-flash-tts', name: 'Gemini 3.8 Flash TTS (Free-Tier Expressive Voice Design)' }
 ];
 
 const DEPRECATED_TEXT_MODELS = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-pro', 'gemini-2.0-flash', 'gemini-2.0-pro', 'gemini-2.5-flash', 'gemini-2.5-pro'];
@@ -79,6 +80,26 @@ export const getStoredTextModel = () => {
   return model;
 };
 export const setStoredTextModel = (model: string) => localStorage.setItem(TEXT_MODEL_STORAGE_KEY, model);
+
+/**
+ * Free-Tier-First visual background control:
+ * Defaults to false (uses zero-cost procedural thematic SVG canvas).
+ * Users with a paid Gemini key can explicitly opt into AI-generated image backgrounds.
+ */
+export const getStoredUseAiBackgroundArt = (): boolean => {
+  try {
+    return localStorage.getItem(USE_AI_BACKGROUND_ART_KEY) === 'true';
+  } catch {
+    return false;
+  }
+};
+export const setStoredUseAiBackgroundArt = (enabled: boolean) => {
+  try {
+    localStorage.setItem(USE_AI_BACKGROUND_ART_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // ignore storage errors
+  }
+};
 
 export const Type = {
   STRING: 'STRING',
@@ -165,28 +186,47 @@ export const checkServerVoiceHealth = async (probeTts = true): Promise<ServerHea
   return await response.json();
 };
 
-const withRetry = async <T>(fn: () => Promise<T>, retries = 5, delay = 2000): Promise<T> => {
+const isDailyQuotaOrFatalError = (error: any): boolean => {
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('invalid api key') ||
+    msg.includes('per day') ||
+    msg.includes('perday') ||
+    msg.includes('requests per day') ||
+    msg.includes('free_tier_requests') ||
+    msg.includes('limit: 0') ||
+    msg.includes('exceeded your current quota')
+  );
+};
+
+const withRetry = async <T>(fn: () => Promise<T>, retries = 3, delay = 2000): Promise<T> => {
   try {
     return await fn();
   } catch (error: any) {
+    if (isDailyQuotaOrFatalError(error)) {
+      throw error;
+    }
+
+    const msg = String(error?.message || '');
     const isTransient = 
       error.status === 502 ||
       error.status === 503 || 
       error.status === 429 || 
-      error.message?.includes('502') ||
-      error.message?.includes('503') || 
-      error.message?.includes('429') ||
-      error.message?.includes('high demand') ||
-      error.message?.includes('UNAVAILABLE') ||
-      error.message?.includes('RESOURCE_EXHAUSTED') ||
-      error.message?.includes('Resource has been exhausted') ||
-      error.message?.includes('rate limit') ||
-      error.message?.includes('Too Many Requests') ||
-      error.message?.includes('Quota exceeded');
+      msg.includes('502') ||
+      msg.includes('503') || 
+      msg.includes('429') ||
+      msg.includes('high demand') ||
+      msg.includes('UNAVAILABLE') ||
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('Resource has been exhausted') ||
+      msg.includes('rate limit') ||
+      msg.includes('Too Many Requests');
 
     if (retries > 0 && isTransient) {
-      // Add jitter to delay (longer base delay for rate limits)
-      const baseDelay = error.status === 429 || error.message?.includes('429') || error.message?.includes('RESOURCE_EXHAUSTED') ? Math.max(delay, 3000) : delay;
+      // Add jitter to delay (longer base delay for RPM rate limits)
+      const baseDelay = error.status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') ? Math.max(delay, 3000) : delay;
       const jitter = Math.random() * 1000;
       await new Promise(resolve => setTimeout(resolve, baseDelay + jitter));
       return withRetry(fn, retries - 1, baseDelay * 1.5);
@@ -244,36 +284,214 @@ const getScriptInstructions = (script: ScriptType): string => {
   }
 };
 
+type ProceduralTheme = 'temple' | 'zen' | 'islamic' | 'futuristic' | 'modern' | 'manuscript';
+
 export const createThematicFallbackImage = (style: ArtStyle, ratio: AspectRatio): string => {
   const { width, height } = getDimensions(ratio);
-  const isThai = style === ArtStyle.RATTANAKOSIN || style === ArtStyle.AYUTTHAYA || style === ArtStyle.SUKHOTHAI;
-  const primaryBg = isThai ? '#1c0f08' : '#140c08';
-  const secondaryBg = isThai ? '#2a150c' : '#1e110b';
-  const gold = '#d4af37';
-  const deepGold = '#996515';
+  const cx = width / 2;
+  const cy = height / 2;
+  const minDim = Math.min(width, height);
+
+  // Classify visual style into expressive procedural canvas themes
+  let theme: ProceduralTheme = 'temple';
+  let topBg = '#2c110b';
+  let midBg = '#5c1f12';
+  let botBg = '#1a0a07';
+  let aura = '#f59e0b';
+  let accent = '#f3d06b';
+  let secondary = '#b45309';
+
+  const s = String(style);
+  if (
+    s.includes('ZEN') || s.includes('SUMI') || s.includes('UKIYO') ||
+    s.includes('WATERCOLOR') || s.includes('PASTEL') || s.includes('CHARCOAL') ||
+    s.includes('PEN_AND_INK') || s.includes('LINOCUT') || s.includes('WOODCUT') ||
+    s.includes('SKETCH') || s.includes('IREZUMI')
+  ) {
+    theme = 'zen';
+    topBg = '#1f2937';
+    midBg = '#374151';
+    botBg = '#111827';
+    aura = '#fbbf24';
+    accent = '#e5dcc5';
+    secondary = '#dc2626';
+  } else if (
+    s.includes('ISLAMIC') || s.includes('SUFI') || s.includes('ZOROASTRIAN') ||
+    s.includes('MOSAIC') || s.includes('STAINED_GLASS')
+  ) {
+    theme = 'islamic';
+    topBg = '#06332c';
+    midBg = '#0f5e4e';
+    botBg = '#041d19';
+    aura = '#34d399';
+    accent = '#f2cc6c';
+    secondary = '#10b981';
+  } else if (
+    s.includes('HACKER') || s.includes('SYNTHWAVE') || s.includes('SCI_FI') ||
+    s.includes('GLITCH') || s.includes('ASTRONOMICAL') || s.includes('FRACTAL') ||
+    s.includes('CYBER') || s.includes('VOXEL') || s.includes('PIXEL')
+  ) {
+    theme = 'futuristic';
+    topBg = '#0f172a';
+    midBg = '#2e1065';
+    botBg = '#090d16';
+    aura = '#22d3ee';
+    accent = '#38bdf8';
+    secondary = '#ec4899';
+  } else if (
+    s.includes('MODERN') || s.includes('MIDCENTURY') || s.includes('FLAT') ||
+    s.includes('ISOMETRIC') || s.includes('CONSTRUCTIVIST') || s.includes('NEO_VISUAL') ||
+    s.includes('POP_ART') || s.includes('LOW_POLY') || s.includes('VECTOR') ||
+    s.includes('POSTER') || s.includes('TERRAZZO') || s.includes('RISOGRAPH')
+  ) {
+    theme = 'modern';
+    topBg = '#1e293b';
+    midBg = '#334155';
+    botBg = '#0f172a';
+    aura = '#f59e0b';
+    accent = '#fbbf24';
+    secondary = '#38bdf8';
+  } else if (
+    s.includes('BOTANICAL') || s.includes('HERMETIC') || s.includes('ROSICRUCIAN') ||
+    s.includes('MASONIC') || s.includes('SOLOMONIC') || s.includes('MEDIEVAL') ||
+    s.includes('RENAISSANCE') || s.includes('ART_NOUVEAU') || s.includes('TECHNICAL') ||
+    s.includes('HISTORICAL') || s.includes('CYANOTYPE')
+  ) {
+    theme = 'manuscript';
+    topBg = '#172536';
+    midBg = '#283d55';
+    botBg = '#0d1622';
+    aura = '#fcd34d';
+    accent = '#ebd197';
+    secondary = '#60a5fa';
+  } else if (style === ArtStyle.TIBETAN) {
+    theme = 'temple';
+    topBg = '#14234a';
+    midBg = '#253f7d';
+    botBg = '#0b152c';
+    aura = '#fbbf24';
+    accent = '#f3d06b';
+    secondary = '#ef4444';
+  }
+
+  // Generate radiating lotus petals / mandala spokes for temple & islamic themes
+  const petals: string[] = [];
+  if (theme === 'temple' || theme === 'islamic') {
+    const spokeCount = theme === 'islamic' ? 16 : 12;
+    const outerR = minDim * 0.42;
+    const innerR = minDim * 0.18;
+    for (let i = 0; i < spokeCount; i++) {
+      const angle = (i * 360) / spokeCount;
+      petals.push(
+        `<g transform="translate(${cx},${cy}) rotate(${angle})">
+          <path d="M 0 -${innerR} Q ${minDim * 0.065} -${(innerR + outerR) / 2} 0 -${outerR} Q -${minDim * 0.065} -${(innerR + outerR) / 2} 0 -${innerR} Z" fill="${accent}" fill-opacity="0.11" stroke="${accent}" stroke-width="1.8" stroke-opacity="0.34"/>
+        </g>`
+      );
+    }
+  }
+
+  // Theme-specific focal composition so zero-cost slides never look blank
+  let focalArtwork = '';
+  if (theme === 'temple') {
+    focalArtwork = `
+      <!-- Temple Sanctuary Sunburst & Sacred Mandala -->
+      <circle cx="${cx}" cy="${cy * 0.92}" r="${minDim * 0.38}" fill="url(#centerGlow)" opacity="0.72"/>
+      ${petals.join('\n')}
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.32}" fill="none" stroke="${accent}" stroke-width="2" stroke-dasharray="10 8" opacity="0.45"/>
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.22}" fill="none" stroke="${accent}" stroke-width="3" opacity="0.52"/>
+      <!-- Stepped Temple Silhouette along Bottom Horizon -->
+      <path d="M 0 ${height} L 0 ${height * 0.84} Q ${width * 0.14} ${height * 0.78} ${width * 0.25} ${height * 0.84} L ${width * 0.36} ${height * 0.74} L ${cx} ${height * 0.62} L ${width * 0.64} ${height * 0.74} L ${width * 0.75} ${height * 0.84} Q ${width * 0.86} ${height * 0.78} ${width} ${height * 0.84} L ${width} ${height} Z" fill="${botBg}" opacity="0.78"/>
+      <path d="M ${cx} ${height * 0.56} L ${cx + minDim * 0.025} ${height * 0.68} L ${cx - minDim * 0.025} ${height * 0.68} Z" fill="${accent}" opacity="0.42"/>
+    `;
+  } else if (theme === 'zen') {
+    focalArtwork = `
+      <!-- Rising Moon / Sun Disc & Misty Mountain Wash -->
+      <circle cx="${cx * 1.15}" cy="${cy * 0.78}" r="${minDim * 0.22}" fill="${aura}" opacity="0.32"/>
+      <circle cx="${cx * 1.15}" cy="${cy * 0.78}" r="${minDim * 0.27}" fill="none" stroke="${accent}" stroke-width="10" stroke-dasharray="${Math.round(minDim * 1.25)} 180" opacity="0.45"/>
+      <!-- Layered Atmospheric Mountain Ridges -->
+      <path d="M 0 ${height * 0.76} Q ${width * 0.22} ${height * 0.54} ${width * 0.45} ${height * 0.70} T ${width} ${height * 0.64} L ${width} ${height} L 0 ${height} Z" fill="${topBg}" opacity="0.78"/>
+      <path d="M 0 ${height * 0.85} Q ${width * 0.30} ${height * 0.68} ${width * 0.58} ${height * 0.80} T ${width} ${height * 0.74} L ${width} ${height} L 0 ${height} Z" fill="${botBg}" opacity="0.92"/>
+      <!-- Traditional Corner Stamp Accent -->
+      <rect x="${width - 132}" y="${height - 132}" width="64" height="64" rx="8" fill="${secondary}" opacity="0.48"/>
+    `;
+  } else if (theme === 'islamic') {
+    focalArtwork = `
+      <!-- Sacred Star Rosette & Emerald Illumination -->
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.42}" fill="url(#centerGlow)" opacity="0.65"/>
+      ${petals.join('\n')}
+      <rect x="${cx - minDim * 0.22}" y="${cy - minDim * 0.22}" width="${minDim * 0.44}" height="${minDim * 0.44}" fill="none" stroke="${accent}" stroke-width="2.5" opacity="0.48"/>
+      <rect x="${cx - minDim * 0.22}" y="${cy - minDim * 0.22}" width="${minDim * 0.44}" height="${minDim * 0.44}" transform="rotate(45 ${cx} ${cy})" fill="none" stroke="${accent}" stroke-width="2.5" opacity="0.48"/>
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.34}" fill="none" stroke="${secondary}" stroke-width="2" opacity="0.45"/>
+    `;
+  } else if (theme === 'futuristic') {
+    const gridLines: string[] = [];
+    const horizonY = height * 0.68;
+    for (let i = -8; i <= 8; i++) {
+      gridLines.push(`<line x1="${cx + i * (width * 0.045)}" y1="${horizonY}" x2="${cx + i * (width * 0.16)}" y2="${height}" stroke="${accent}" stroke-width="1.5" opacity="0.35"/>`);
+    }
+    for (let j = 1; j <= 6; j++) {
+      const yPos = horizonY + Math.pow(j / 6, 1.6) * (height - horizonY);
+      gridLines.push(`<line x1="0" y1="${yPos}" x2="${width}" y2="${yPos}" stroke="${secondary}" stroke-width="1.5" opacity="0.38"/>`);
+    }
+    focalArtwork = `
+      <!-- Orbital Beacon & Perspective Horizon Grid -->
+      <circle cx="${cx}" cy="${horizonY * 0.72}" r="${minDim * 0.26}" fill="url(#centerGlow)" opacity="0.72"/>
+      <circle cx="${cx}" cy="${horizonY * 0.72}" r="${minDim * 0.31}" fill="none" stroke="${accent}" stroke-width="2" stroke-dasharray="14 10" opacity="0.5"/>
+      <ellipse cx="${cx}" cy="${horizonY * 0.72}" rx="${minDim * 0.44}" ry="${minDim * 0.11}" transform="rotate(-14 ${cx} ${horizonY * 0.72})" fill="none" stroke="${secondary}" stroke-width="2.5" opacity="0.5"/>
+      <line x1="0" y1="${horizonY}" x2="${width}" y2="${horizonY}" stroke="${accent}" stroke-width="3" opacity="0.65"/>
+      ${gridLines.join('\n')}
+    `;
+  } else if (theme === 'modern') {
+    focalArtwork = `
+      <!-- Architectural Color Planes & Bauhaus Geometry -->
+      <circle cx="${width * 0.78}" cy="${height * 0.26}" r="${minDim * 0.24}" fill="${aura}" opacity="0.38"/>
+      <path d="M 0 ${height * 0.62} L ${width * 0.55} ${height * 0.35} L ${width} ${height * 0.58} L ${width} ${height} L 0 ${height} Z" fill="${botBg}" opacity="0.62"/>
+      <path d="M ${width * 0.12} ${height} L ${width * 0.48} ${height * 0.46} L ${width * 0.88} ${height} Z" fill="${secondary}" opacity="0.18"/>
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.36}" fill="none" stroke="${accent}" stroke-width="2.5" opacity="0.45"/>
+      <line x1="${width * 0.08}" y1="${height * 0.18}" x2="${width * 0.34}" y2="${height * 0.18}" stroke="${accent}" stroke-width="4" opacity="0.6"/>
+    `;
+  } else {
+    focalArtwork = `
+      <!-- Illuminated Astrolabe & Archival Foil Blueprint -->
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.39}" fill="url(#centerGlow)" opacity="0.6"/>
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.36}" fill="none" stroke="${accent}" stroke-width="2.2" opacity="0.5"/>
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.28}" fill="none" stroke="${secondary}" stroke-width="1.6" stroke-dasharray="6 8" opacity="0.5"/>
+      <line x1="60" y1="${cy}" x2="${width - 60}" y2="${cy}" stroke="${accent}" stroke-width="1.2" opacity="0.28"/>
+      <line x1="${cx}" y1="60" x2="${cx}" y2="${height - 60}" stroke="${accent}" stroke-width="1.2" opacity="0.28"/>
+      <circle cx="${cx}" cy="${cy}" r="${minDim * 0.16}" fill="none" stroke="${accent}" stroke-width="2" opacity="0.45"/>
+    `;
+  }
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <defs>
-      <radialGradient id="bgGrad" cx="50%" cy="50%" r="70%">
-        <stop offset="0%" stop-color="${secondaryBg}"/>
-        <stop offset="100%" stop-color="${primaryBg}"/>
+      <linearGradient id="skyGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="${topBg}"/>
+        <stop offset="50%" stop-color="${midBg}"/>
+        <stop offset="100%" stop-color="${botBg}"/>
+      </linearGradient>
+      <radialGradient id="centerGlow" cx="50%" cy="46%" r="55%">
+        <stop offset="0%" stop-color="${aura}" stop-opacity="0.58"/>
+        <stop offset="55%" stop-color="${secondary}" stop-opacity="0.24"/>
+        <stop offset="100%" stop-color="${botBg}" stop-opacity="0"/>
       </radialGradient>
       <pattern id="motif" width="120" height="120" patternUnits="userSpaceOnUse">
-        <path d="M60 15 L75 45 L105 60 L75 75 L60 105 L45 75 L15 60 L45 45 Z" fill="none" stroke="${gold}" stroke-width="0.8" opacity="0.12"/>
-        <circle cx="60" cy="60" r="10" fill="none" stroke="${gold}" stroke-width="0.6" opacity="0.15"/>
+        <path d="M60 15 L75 45 L105 60 L75 75 L60 105 L45 75 L15 60 L45 45 Z" fill="none" stroke="${accent}" stroke-width="1" opacity="0.26"/>
+        <circle cx="60" cy="60" r="10" fill="none" stroke="${accent}" stroke-width="0.8" opacity="0.28"/>
       </pattern>
     </defs>
-    <rect width="${width}" height="${height}" fill="url(#bgGrad)"/>
+    <rect width="${width}" height="${height}" fill="url(#skyGrad)"/>
+    <rect width="${width}" height="${height}" fill="url(#centerGlow)"/>
     <rect width="${width}" height="${height}" fill="url(#motif)"/>
-    <!-- Ornate Double Border -->
-    <rect x="24" y="24" width="${width - 48}" height="${height - 48}" fill="none" stroke="${gold}" stroke-width="4" opacity="0.85"/>
-    <rect x="36" y="36" width="${width - 72}" height="${height - 72}" fill="none" stroke="${deepGold}" stroke-width="1.5" opacity="0.65"/>
+    ${focalArtwork}
+    <!-- Ornate Double Museum Border -->
+    <rect x="24" y="24" width="${width - 48}" height="${height - 48}" fill="none" stroke="${accent}" stroke-width="4" opacity="0.88"/>
+    <rect x="38" y="38" width="${width - 76}" height="${height - 76}" fill="none" stroke="${secondary}" stroke-width="1.8" opacity="0.72"/>
     <!-- Corner Accents -->
-    <g stroke="${gold}" stroke-width="2.5" fill="none" opacity="0.9">
-      <path d="M 24 90 L 90 24 M 24 120 L 120 24 M 36 75 L 75 36"/>
-      <path d="M ${width - 24} 90 L ${width - 90} 24 M ${width - 24} 120 L ${width - 120} 24 M ${width - 36} 75 L ${width - 75} 36"/>
-      <path d="M 24 ${height - 90} L 90 ${height - 24} M 24 ${height - 120} L 120 ${height - 24} M 36 ${height - 75} L 75 ${height - 36}"/>
-      <path d="M ${width - 24} ${height - 90} L ${width - 90} ${height - 24} M ${width - 24} ${height - 120} L ${width - 120} ${height - 24} M ${width - 36} ${height - 75} L ${width - 75} ${height - 36}"/>
+    <g stroke="${accent}" stroke-width="3" fill="none" opacity="0.92">
+      <path d="M 24 96 L 96 24 M 24 132 L 132 24 M 38 80 L 80 38"/>
+      <path d="M ${width - 24} 96 L ${width - 96} 24 M ${width - 24} 132 L ${width - 132} 24 M ${width - 38} 80 L ${width - 80} 38"/>
+      <path d="M 24 ${height - 96} L 96 ${height - 24} M 24 ${height - 132} L 132 ${height - 24} M 38 ${height - 80} L 80 ${height - 38}"/>
+      <path d="M ${width - 24} ${height - 96} L ${width - 96} ${height - 24} M ${width - 24} ${height - 132} L ${width - 132} ${height - 24} M ${width - 38} ${height - 80} L ${width - 80} ${height - 38}"/>
     </g>
   </svg>`;
 
@@ -281,7 +499,13 @@ export const createThematicFallbackImage = (style: ArtStyle, ratio: AspectRatio)
 };
 
 export const generateBackgroundArt = async (prompt: string, style: ArtStyle, ratio: AspectRatio): Promise<string> => {
-  console.log(`[Artisan] Manifesting background for style: ${style} with prompt: ${prompt}`);
+  // Free-Tier-First default: render crisp zero-cost procedural thematic canvas unless paid AI art is explicitly opted in
+  if (!getStoredUseAiBackgroundArt()) {
+    console.log(`[Artisan] Free-Tier Mode active — rendering zero-cost procedural thematic canvas for ${style}.`);
+    return createThematicFallbackImage(style, ratio);
+  }
+
+  console.log(`[Artisan] Manifesting paid AI background for style: ${style} with prompt: ${prompt}`);
 
   const ancientStyleDirectives = "CRITICAL: NO MODERN TECHNOLOGY. NO COMPUTERS. NO PHONES. NO MODERN PHOTOGRAPHY. NO REALISTIC HUMAN EYES. MUST BE TRADITIONAL ART ONLY.";
   
@@ -1204,16 +1428,26 @@ export const speakTextAloud = (text: string, voiceName?: string): void => {
 
   const utterance = new SpeechSynthesisUtterance(sanitized);
   utterance.rate = 0.95;
-  utterance.pitch = (voiceName === 'Kore' || voiceName === 'Zephyr') ? 1.15 : 0.9;
+  utterance.pitch = (voiceName === 'Kore' || voiceName === 'Zephyr') ? 1.1 : 0.92;
+
+  const hasThai = /[\u0E00-\u0E7F]/.test(sanitized);
+  const hasCjk = /[\u4E00-\u9FFF]/.test(sanitized);
+  const hasJapanese = /[\u3040-\u30FF]/.test(sanitized);
+  const hasKorean = /[\uAC00-\uD7AF]/.test(sanitized);
+  const hasArabic = /[\u0600-\u06FF]/.test(sanitized);
+  const targetLangPrefix = hasThai ? 'th' : hasJapanese ? 'ja' : hasKorean ? 'ko' : hasCjk ? 'zh' : hasArabic ? 'ar' : 'en';
+  if (hasThai) utterance.lang = 'th-TH';
 
   const voices = window.speechSynthesis.getVoices();
   if (voices.length > 0) {
     const isFemale = voiceName === 'Kore' || voiceName === 'Zephyr';
-    const preferredVoice = voices.find(v => 
+    const langVoices = voices.filter(v => v.lang.toLowerCase().startsWith(targetLangPrefix));
+    const pool = langVoices.length > 0 ? langVoices : voices;
+    const preferredVoice = pool.find(v => 
       isFemale 
-        ? (v.name.includes('Female') || v.name.includes('Samantha') || v.name.includes('Victoria') || v.name.includes('Zira'))
-        : (v.name.includes('Male') || v.name.includes('Daniel') || v.name.includes('George') || v.name.includes('David'))
-    ) || voices.find(v => v.lang.startsWith('en')) || voices[0];
+        ? (v.name.includes('Female') || v.name.includes('Samantha') || v.name.includes('Victoria') || v.name.includes('Zira') || v.name.includes('Premwadee') || v.name.includes('Kanya'))
+        : (v.name.includes('Male') || v.name.includes('Daniel') || v.name.includes('George') || v.name.includes('David') || v.name.includes('Niwat'))
+    ) || pool[0];
     
     if (preferredVoice) {
       utterance.voice = preferredVoice;
@@ -1235,23 +1469,9 @@ const synthesizeSingleChunk = async (
   voiceName: string,
   voicePrompt?: string
 ): Promise<Uint8Array> => {
-  const conciseStyle = voicePrompt && voicePrompt.trim()
+  const customStyle = voicePrompt && voicePrompt.trim()
     ? voicePrompt.replace(/\s+/g, ' ').trim().slice(0, 140)
-    : 'Clear, articulate, natural narration';
-
-  const primaryContents = [
-    {
-      role: 'user',
-      parts: [
-        {
-          text: chunkText,
-          speechMetadata: {
-            style: conciseStyle,
-          },
-        },
-      ],
-    },
-  ];
+    : '';
 
   const callModel = async (contentsPayload: any) => {
     return await callServerGenerateContent({
@@ -1268,40 +1488,53 @@ const synthesizeSingleChunk = async (
     });
   };
 
-  let response: GenerateContentResponse;
+  let response: GenerateContentResponse | undefined;
   let candidate: any;
   let base64Audio: string | undefined;
 
-  try {
-    response = await withRetry(() => callModel(primaryContents), 2);
-    candidate = response.candidates?.[0];
-    if (candidate?.content?.parts) {
-      for (const part of candidate.content.parts) {
-        if (part.inlineData?.data) {
-          base64Audio = part.inlineData.data;
-          break;
+  // Only send speechMetadata when custom voice styling is active; plain narration stays 1 request per slide.
+  if (customStyle) {
+    const styledContents = [
+      {
+        role: 'user',
+        parts: [
+          {
+            text: chunkText,
+            speechMetadata: {
+              style: customStyle,
+            },
+          },
+        ],
+      },
+    ];
+    try {
+      response = await withRetry(() => callModel(styledContents), 1);
+      candidate = response.candidates?.[0];
+      if (candidate?.content?.parts) {
+        for (const part of candidate.content.parts) {
+          if (part.inlineData?.data) {
+            base64Audio = part.inlineData.data;
+            break;
+          }
         }
       }
-    }
-  } catch (primaryErr: any) {
-    // Only swallow and retry without speechMetadata if it looks like an invalid argument / style metadata issue
-    if (primaryErr?.status === 400) {
-      console.warn(`[TTS] Primary speechMetadata call rejected with 400 on ${modelName}, retrying without metadata...`);
-    } else {
-      throw primaryErr;
+    } catch (primaryErr: any) {
+      if (primaryErr?.status === 400 && !isDailyQuotaOrFatalError(primaryErr)) {
+        console.warn(`[TTS] Custom speechMetadata call rejected with 400 on ${modelName}, falling back to direct text...`);
+      } else {
+        throw primaryErr;
+      }
     }
   }
 
-  // If first attempt returned no audio or rejected style metadata, retry once with clean plain user part
   if (!base64Audio) {
-    console.warn(`[TTS] Retrying chunk on model ${modelName} with direct user text...`);
-    const fallbackContents = [
+    const plainContents = [
       {
         role: 'user',
         parts: [{ text: chunkText }],
       },
     ];
-    response = await withRetry(() => callModel(fallbackContents), 1);
+    response = await withRetry(() => callModel(plainContents), 1);
 
     candidate = response.candidates?.[0];
     if (candidate?.content?.parts) {
@@ -1369,7 +1602,8 @@ export const generateSpeech = async (
     resolvedVoice = 'Charon';
   }
 
-  const chunks = chunkTextForTTS(sanitizedText, 1800);
+  // Use 4200-char segments so a full narrative slide completes in 1 single TTS API request on free tier
+  const chunks = chunkTextForTTS(sanitizedText, 4200);
   console.log(`[TTS] Synthesizing speech with voice ${resolvedVoice} across ${chunks.length} segment(s)...`);
 
   const preferredModel = configuredModel && configuredModel !== 'auto' ? configuredModel : undefined;

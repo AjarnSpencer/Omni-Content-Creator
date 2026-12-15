@@ -366,7 +366,34 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     if (!backgroundUrl) return;
     
     try {
-      // If it's already a data URL, we can just download it
+      if (backgroundUrl.startsWith('data:image/svg+xml')) {
+        const img = new Image();
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error('SVG background load failed'));
+          img.src = backgroundUrl;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, width, height);
+          const pngBlob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png', 1.0));
+          if (pngBlob) {
+            const url = URL.createObjectURL(pngBlob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `${title || 'visual-art'}-background.png`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+            return;
+          }
+        }
+      }
+
       if (backgroundUrl.startsWith('data:')) {
         const link = document.createElement('a');
         link.href = backgroundUrl;
@@ -412,11 +439,11 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         <div className="absolute inset-0 z-0 overflow-hidden">
           <img 
             src={backgroundUrl} 
-            className="w-full h-full object-cover opacity-90 transition-opacity duration-1000" 
+            className="w-full h-full object-cover opacity-95 transition-opacity duration-1000" 
             alt="Visual Mural" 
             referrerPolicy="no-referrer"
           />
-          <div className="absolute inset-0 bg-[#2a0a0a] opacity-35 backdrop-blur-[0.5px]" />
+          <div className="absolute inset-0 bg-[#1a0a07] opacity-15" />
         </div>
       )}
 
